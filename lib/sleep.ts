@@ -120,18 +120,22 @@ export type SleepRow = {
   rem_min: number | null;
 };
 
-/** One night: the main sleep that ended on `day`, with the day's naps added up separately. */
+/** One sleep session within a day: the main sleep or a later nap/second sleep. */
+export type SleepSession = { start: string; end: string; asleep: number; inBed: number; nap: boolean };
+
+/** One night: every sleep session that ended on `day` added together (as Google Health does), with each session listed in `sessions`. */
 export type Night = {
   day: string;
+  /** Start of the first session and end of the last */
   start: string;
   end: string;
+  sessions: SleepSession[];
   asleep: number;
   inBed: number;
   awake: number;
   deep: number | null;
   light: number | null;
   rem: number | null;
-  napMin: number;
   score: number;
 };
 
@@ -166,25 +170,34 @@ export function napsOf(rows: SleepRow[], day: string): Nap[] {
     .sort((a, b) => a.start.localeCompare(b.start));
 }
 
-/** One Night per day, oldest first. The longest non-nap session is the night; a day with only naps has no night. */
+/** Sum of a nullable minutes field across sessions: null only when none of them has it. */
+const sumOf = (rows: SleepRow[], pick: (r: SleepRow) => number | null) => {
+  const xs = rows.map(pick).filter((v): v is number => v !== null);
+  return xs.length ? xs.reduce((s, v) => s + v, 0) : null;
+};
+
+/**
+ * One Night per day, oldest first. Like Google Health, a day's total adds up all its sessions, so a night plus a later second sleep
+ * counts as one day of sleep. A day with only naps has no night: those show on their own.
+ */
 export function nightsOf(rows: SleepRow[]): Night[] {
   const byDay = new Map<string, SleepRow[]>();
   for (const r of rows) byDay.set(r.day, [...(byDay.get(r.day) ?? []), r]);
   const out: Night[] = [];
   for (const [day, list] of byDay) {
-    const main = list.filter((r) => !r.nap).sort((a, b) => b.asleep_min - a.asleep_min)[0];
-    if (!main) continue;
+    if (!list.some((r) => !r.nap)) continue;
+    const sorted = [...list].sort((a, b) => a.started_at.localeCompare(b.started_at));
     const night = {
       day,
-      start: main.started_at,
-      end: main.ended_at,
-      asleep: main.asleep_min,
-      inBed: main.in_bed_min,
-      awake: main.awake_min,
-      deep: main.deep_min,
-      light: main.light_min,
-      rem: main.rem_min,
-      napMin: list.filter((r) => r.nap).reduce((s, r) => s + r.asleep_min, 0),
+      start: sorted[0].started_at,
+      end: sorted.reduce((latest, r) => (r.ended_at > latest ? r.ended_at : latest), sorted[0].ended_at),
+      sessions: sorted.map((r) => ({ start: r.started_at, end: r.ended_at, asleep: r.asleep_min, inBed: r.in_bed_min, nap: r.nap })),
+      asleep: sorted.reduce((s, r) => s + r.asleep_min, 0),
+      inBed: sorted.reduce((s, r) => s + r.in_bed_min, 0),
+      awake: sorted.reduce((s, r) => s + r.awake_min, 0),
+      deep: sumOf(sorted, (r) => r.deep_min),
+      light: sumOf(sorted, (r) => r.light_min),
+      rem: sumOf(sorted, (r) => r.rem_min),
     };
     out.push({ ...night, score: sleepScore(night) });
   }
@@ -221,13 +234,13 @@ export function groupNights(nights: Night[], bucket: "day" | "week" | "month"): 
       day,
       start: list[0].start,
       end: list[list.length - 1].end,
+      sessions: [],
       asleep: avg((n) => n.asleep) ?? 0,
       inBed: avg((n) => n.inBed) ?? 0,
       awake: avg((n) => n.awake) ?? 0,
       deep: avg((n) => n.deep),
       light: avg((n) => n.light),
       rem: avg((n) => n.rem),
-      napMin: avg((n) => n.napMin) ?? 0,
     };
     return { ...merged, score: sleepScore(merged) };
   }).sort((a, b) => a.day.localeCompare(b.day));

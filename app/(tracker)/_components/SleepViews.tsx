@@ -153,7 +153,6 @@ export function SleepPeek({
   }
 
   const delta = avg === null ? null : night.asleep - avg;
-  const napMin = naps.reduce((sum, n) => sum + n.min, 0);
   return (
     <button
       type="button"
@@ -166,11 +165,7 @@ export function SleepPeek({
         <ChevronRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" aria-hidden />
       </span>
       <b className="font-heading text-3xl leading-none font-normal whitespace-nowrap sm:text-4xl">{fmtSleep(night.asleep)}</b>
-      {napMin > 0 && (
-        <span className="text-xs font-semibold text-chart-4">
-          + {fmtSleep(napMin)} {naps.length === 1 ? "nap" : "naps"}
-        </span>
-      )}
+      {night.sessions.length > 1 && <span className="text-xs font-semibold text-chart-4">{night.sessions.length} sleeps today</span>}
       {hasStages(night) && <StageBar night={night} />}
       <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
         <span className="rounded-full bg-chart-4/15 px-2 py-0.5 font-semibold whitespace-nowrap text-chart-4">
@@ -197,6 +192,27 @@ function NapList({ naps }: { naps: Nap[] }) {
               {clock(n.start)} – {clock(n.end)}
             </span>
             <b>{fmtSleep(n.min)}</b>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** Each sleep session of the day with when it was and how long, as Google Health lists them. */
+function SessionList({ sessions }: { sessions: Night["sessions"] }) {
+  if (sessions.length < 2) return null;
+  return (
+    <section className="grid gap-2">
+      <h3 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">Sleep sessions</h3>
+      <ul className="grid gap-1.5 text-sm">
+        {sessions.map((s) => (
+          <li key={s.start} className="flex items-center justify-between gap-3">
+            <span className="text-muted-foreground">
+              {clock(s.start)} – {clock(s.end)}
+              {s.nap ? " · nap" : ""}
+            </span>
+            <b>{fmtSleep(s.asleep)}</b>
           </li>
         ))}
       </ul>
@@ -234,7 +250,7 @@ export function SleepSheet({ open, onOpenChange, nights, naps = [], day }: { ope
                 <p className="text-sm font-semibold text-chart-4">{scoreLabel(night.score)} night</p>
                 <b className="font-heading text-4xl leading-none font-normal">{fmtSleep(night.asleep)}</b>
                 <p className="text-sm text-muted-foreground">
-                  {clock(night.start)} – {clock(night.end)} · {fmtSleep(night.inBed)} in bed
+                  {night.sessions.length > 1 ? `${night.sessions.length} sleeps` : `${clock(night.start)} – ${clock(night.end)}`} · {fmtSleep(night.inBed)} in bed
                 </p>
                 {avgAsleep !== null && (
                   <p className="text-sm">
@@ -272,7 +288,7 @@ export function SleepSheet({ open, onOpenChange, nights, naps = [], day }: { ope
               </section>
             )}
 
-            <NapList naps={naps} />
+            <SessionList sessions={night.sessions} />
 
             {/* The last week side by side */}
             {week.length > 1 && (
