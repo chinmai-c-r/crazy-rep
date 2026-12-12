@@ -97,7 +97,8 @@ export default function ScanView() {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- reading the URL on every visit
     if (MEAL_TYPES.some((m) => m.value === t)) setMealType(t as MealType);
     const linked = parseDay(new URLSearchParams(window.location.search).get("date"));
-    if (linked) setDay(localDay(linked));
+    // No ?date= means a fresh visit for today, not whatever day an earlier visit left behind
+    setDay(localDay(linked ?? new Date()));
     // "Log again": put the dish in the name box. If an unfinished meal is still on screen, start clean first.
     const name = linkedName();
     if (name && name !== form.getValues("name")) {

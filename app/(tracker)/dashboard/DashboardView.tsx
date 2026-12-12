@@ -2,7 +2,7 @@
 
 import { Camera, ChevronLeft, ChevronRight } from "lucide-react";
 import Link from "next/link";
-import { useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -35,9 +35,19 @@ export default function DashboardView() {
   // Coming back from logging a meal for an earlier day (?date=2026-11-06): show that day. Runs on every visit, since this page is kept alive.
   useLayoutEffect(() => {
     const linked = parseDay(new URLSearchParams(window.location.search).get("date"));
+    // No ?date= means the Today tab: show today, even if an earlier visit (or yesterday's session) left another day selected
     // eslint-disable-next-line react-hooks/set-state-in-effect -- reading the URL on every visit
-    if (linked) setDate(linked);
+    setDate(linked ?? new Date());
   }, []);
+  // Keep the address in step with the day shown, so a refresh doesn't jump back to a stale ?date=
+  useEffect(() => {
+    if (window.location.pathname !== "/dashboard") return;
+    const day = localDay(date);
+    const url = new URL(window.location.href);
+    if (day === localDay(new Date())) url.searchParams.delete("date");
+    else url.searchParams.set("date", day);
+    if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
+  }, [date]);
   const { start, end } = useMemo(() => dayRange(date), [date]);
   const { profile, loading: profileLoading, reload: reloadProfile } = useProfile();
   const online = useOnline();
