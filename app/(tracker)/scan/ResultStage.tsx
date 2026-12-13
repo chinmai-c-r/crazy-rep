@@ -35,7 +35,7 @@ import PlacePicker from "../_components/PlacePicker";
 import ItemStepper from "../_components/ItemStepper";
 import NutrientGrid from "../_components/NutrientGrid";
 import { SectionTitle } from "../_components/Page";
-import { useRolling } from "../_components/Ring";
+import { RollingInt, useRolling } from "../_components/Ring";
 import { MealTypeRow } from "./DetailsStage";
 
 type Form = UseFormReturn<
@@ -196,11 +196,15 @@ function ServingsStepper({
   onChange,
 }: {
   value: number;
-  onChange: (v: number) => void;
+  onChange: (update: (v: number) => number) => void;
 }) {
-  const step = (d: number) => {
+  // Update from the latest state, not the rendered `value`, so quick taps in a row don't start from a stale number.
+  const step = (dir: 1 | -1) => {
     buzz();
-    onChange(Math.min(20, Math.max(0.25, Math.round((value + d) * 4) / 4)));
+    onChange((v) => {
+      const d = dir * (dir > 0 ? (v >= 1 ? 0.5 : 0.25) : v > 1 ? 0.5 : 0.25);
+      return Math.min(20, Math.max(0.25, Math.round((v + d) * 4) / 4));
+    });
   };
   return (
     <div className="flex items-center justify-between gap-3">
@@ -215,7 +219,7 @@ function ServingsStepper({
           variant="secondary"
           size="icon-sm"
           className="size-8 rounded-full active:scale-90"
-          onClick={() => step(value > 1 ? -0.5 : -0.25)}
+          onClick={() => step(-1)}
           aria-label="Fewer servings"
         >
           <Minus className="size-4" />
@@ -238,7 +242,7 @@ function ServingsStepper({
           type="button"
           size="icon-sm"
           className="size-8 rounded-full shadow-[0_4px_12px_-3px_rgb(var(--primary-rgb)/0.6)] active:scale-90"
-          onClick={() => step(value >= 1 ? 0.5 : 0.25)}
+          onClick={() => step(1)}
           aria-label="More servings"
         >
           <Plus className="size-4" />
@@ -422,7 +426,7 @@ export type ResultProps = {
   /** Items the person typed in because they weren't detected. */
   onAddItems: (items: FoodItem[], insights: string[]) => void;
   servings: number;
-  onServings: (v: number) => void;
+  onServings: (update: (v: number) => number) => void;
   mealType: MealType;
   onMealType: (v: MealType) => void;
   place: string;
@@ -450,7 +454,6 @@ export default function ResultStage(p: ResultProps) {
       ].filter((w): w is string => Boolean(w)),
     ),
   ];
-  const kcal = useRolling(p.totals.calories, reduce);
   const goalPct = Math.round((p.totals.calories / goal) * 100);
   const [adding, setAdding] = useState(false); // an item is being looked up: hold the Log button
   const [burst, setBurst] = useState(!reduce);
@@ -538,7 +541,7 @@ export default function ResultStage(p: ResultProps) {
           <div>
             <p className="flex items-baseline gap-2">
               <span className="bg-gradient-to-r from-primary via-mid to-chart-4 bg-clip-text font-heading text-7xl leading-none text-transparent [filter:drop-shadow(0_0_24px_rgb(var(--primary-rgb)/0.35))]">
-                {fmt(Math.round(kcal))}
+                <RollingInt value={p.totals.calories} reduce={reduce} />
               </span>
               <span className="text-base text-muted-foreground">kcal</span>
             </p>

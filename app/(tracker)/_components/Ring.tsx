@@ -29,6 +29,11 @@ export function useRolling(target: number, reduce: boolean, duration = DURATION)
   return reduce ? target : shown;
 }
 
+/** Rolls a whole number in its own component, so each animation frame re-renders only this text and not the screen around it. */
+export function RollingInt({ value, reduce, duration }: { value: number; reduce: boolean; duration?: number }) {
+  return <>{fmt(Math.round(useRolling(value, reduce, duration)))}</>;
+}
+
 const GRADIENTS = {
   ok: ["var(--primary)", "var(--mid)", "var(--chart-4)"],
   over: ["var(--warn)", "var(--chart-2)", "var(--chart-3)"],
