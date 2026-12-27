@@ -8,6 +8,7 @@
  *   npm run cache:enrich -- --steps embed                  # only (re-)embed rows missing embeddings
  *   npm run cache:enrich -- --models gemini-3.1-flash-lite,gemini-2.5-flash-lite
  *   npm run cache:enrich -- --dry-run
+ *   npm run food:enrich                                    # diet + price for the food ideas (see below)
  *
  * Embeddings use lib/embeddings.ts: the app embeds user searches with the same model at runtime,
  * and vectors from different models can't be compared.
@@ -17,6 +18,9 @@
  *   generate   ask Gemini for more regional Indian dish names until the catalog reaches --target
  *   nutrition  Gemini estimates nutrition for catalog dishes that aren't cached yet (batched)
  *   embed      embed every row without an embedding (gemini-embedding-001, 768 dims)
+ *   diet       classify dishes as vegan / vegetarian / eggetarian / non_vegetarian (Gemini, cross-checked by lib/food-diet.ts;
+ *              the stricter answer wins). Food ideas only ever use rows that have a diet.
+ *   price      estimate a rough price in rupees for one serving, for the dishes food ideas can suggest
  *
  * Inputs: data/indian-foods.json, data/dish-catalog.json, data/dish-catalog.generated.json
  * Needs .env.local: NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SECRET_KEY, GEMINI_API_KEY
@@ -28,6 +32,7 @@ import WebSocket from "ws";
 import { embedTexts, toVector } from "../lib/embeddings";
 import { buildAnalysis, cacheKey, insights, healthScore } from "../lib/food-text";
 import { getAI, isRetryable, MODELS, thinkingFor } from "../lib/gemini";
+import { dietOfDish } from "../lib/food-diet";
 import { emptyNutrients } from "../lib/nutrition";
 import type { Analysis, Nutrients } from "../lib/schemas";
 
@@ -445,6 +450,150 @@ async function nutrition(catalog: Dish[], existing: Set<string>) {
   if (stop) throw stop;
 }
 
+// ─── Steps: diet and price (for the food ideas) ─────────────
+
+/** Rows the food ideas can use: real dish data, plus popular dishes people typed in. */
+const IDEA_SOURCES = ["indb", "ai-catalog", "ai"];
+const DIETS = ["vegan", "vegetarian", "eggetarian", "non_vegetarian"] as const;
+type DietLabel = (typeof DIETS)[number];
+const STRICTNESS: Record<DietLabel, number> = { vegan: 0, vegetarian: 1, eggetarian: 2, non_vegetarian: 3 };
+
+type IdeaRow = { cache_key: string; name: string; cuisine: string | null; analysis: { items?: { name?: string; portion?: string }[]; totals?: Record<string, number> } };
+
+async function* pages(select: string, filter: (q: any) => any): AsyncGenerator<IdeaRow[]> { // eslint-disable-line @typescript-eslint/no-explicit-any
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await filter(db.from("analysis_cache").select(select).in("source", IDEA_SOURCES)).range(from, from + 999);
+    if (error) throw new Error(`Reading rows failed: ${error.message}`);
+    if (!data?.length) return;
+    yield data as IdeaRow[];
+    if (data.length < 1000) return;
+  }
+}
+
+const DIET_SCHEMA = {
+  type: "array",
+  items: { type: "object", properties: { i: { type: "integer" }, d: { type: "string", enum: [...DIETS] } }, required: ["i", "d"] },
+};
+
+function dietPrompt(batch: IdeaRow[]) {
+  const list = batch
+    .map((r, j) => {
+      const parts = (r.analysis.items ?? []).map((it) => it.name).filter((n) => n && n !== r.name);
+      return `${j + 1}. ${r.name}${r.cuisine ? ` [${r.cuisine}]` : ""}${parts.length ? ` (items: ${parts.slice(0, 8).join(", ")})` : ""}`;
+    })
+    .join("\n");
+  return `Classify each dish below by diet, using the Indian convention. Dish names can be in any Indian language
+(murgh, kozhi, kodi = chicken; meen, machli, maach, maas, masor, chingri, jhinga = fish or prawn; gosht, mamsam = mutton; anda, mutta = egg).
+- non_vegetarian: any meat, poultry, fish, seafood, or their stock, fat or liver.
+- eggetarian: no meat or fish, but egg (or mayonnaise) is an ingredient.
+- vegetarian: no meat, fish or egg, but dairy, ghee, butter, curd, paneer, cream, honey, gelatin, or a dish that is normally made with them.
+- vegan: plant-based only. Do not call a dish vegan if it is normally made with ghee, butter, curd, milk or cream (dal tadka, paratha, naan, pulao, biryani, halwa, korma, kheer and so on).
+When unsure, pick the stricter label (the one with more animal products).
+Return a JSON array with one object per dish: i = dish number, d = the label.
+
+${list}`;
+}
+
+async function diet() {
+  const skipped = new Set<string>();
+  let total = 0;
+  let changed = 0;
+  for (;;) {
+    const todo: IdeaRow[] = [];
+    for await (const page of pages("cache_key, name, cuisine, analysis", (q) => q.is("diet", null))) todo.push(...page.filter((r) => !skipped.has(r.cache_key)));
+    const rows = todo.slice(0, LIMIT);
+    if (!rows.length) break;
+    const batches: IdeaRow[][] = [];
+    for (let i = 0; i < rows.length; i += BATCH) batches.push(rows.slice(i, i + BATCH));
+    log(`diet: ${rows.length} dishes to classify in ${batches.length} batches of ${BATCH} · ${RPM} calls/min`);
+    if (DRY) return;
+
+    let progress = 0;
+    for (const [n, batch] of batches.entries()) {
+      let results: { i: number; d: DietLabel }[];
+      try {
+        results = await generateJson(dietPrompt(batch), DIET_SCHEMA);
+      } catch (err) {
+        if (err instanceof QuotaExhausted) throw err;
+        log(`  batch ${n + 1}/${batches.length}: skipped (${(err as Error).message.slice(0, 120)})`);
+        batch.forEach((r) => skipped.add(r.cache_key));
+        continue;
+      }
+      const byLabel = new Map<DietLabel, string[]>();
+      batch.forEach((r, j) => {
+        const ai = results.find((x) => Number(x.i) === j + 1)?.d;
+        if (!ai || !(ai in STRICTNESS)) return void skipped.add(r.cache_key);
+        const rule = dietOfDish(r.name, (r.analysis.items ?? []).map((it) => it.name ?? ""));
+        const label = STRICTNESS[rule] > STRICTNESS[ai] ? rule : ai; // the stricter of the two
+        if (label !== ai) changed++;
+        byLabel.set(label, [...(byLabel.get(label) ?? []), r.cache_key]);
+      });
+      for (const [label, keys] of byLabel) {
+        const { error } = await db.from("analysis_cache").update({ diet: label }).in("cache_key", keys);
+        if (error) throw new Error(`Saving diets failed: ${error.message}`);
+        total += keys.length;
+        progress += keys.length;
+      }
+      log(`  batch ${n + 1}/${batches.length}: classified ${batch.length} · total ${total} · ${changed} made stricter by the name check`);
+    }
+    if (!progress) break; // nothing new was saved this pass; don't loop on rows that keep failing
+  }
+  log(`diet: done (${total} rows)`);
+}
+
+const PRICE_SCHEMA = {
+  type: "array",
+  items: { type: "object", properties: { i: { type: "integer" }, r: { type: "integer" } }, required: ["i", "r"] },
+};
+
+function pricePrompt(batch: IdeaRow[]) {
+  const list = batch.map((r, j) => `${j + 1}. ${r.name} — ${r.analysis.items?.[0]?.portion ?? "1 serving"}`).join("\n");
+  return `Estimate a typical price in Indian rupees for ONE serving of each dish: what it costs to cook at home or to buy at a casual local eatery in a mid-sized Indian city in 2026 (not a hotel or fine-dining price).
+Return a JSON array with one object per dish: i = dish number, r = whole rupees (between 3 and 1500).
+
+${list}`;
+}
+
+async function price() {
+  const skipped = new Set<string>();
+  const todo: IdeaRow[] = [];
+  // Only dishes the ideas can pick: rich in protein or fiber for their calories
+  for await (const page of pages("cache_key, name, cuisine, analysis", (q) => q.is("price_inr", null).not("diet", "is", null))) {
+    for (const r of page) {
+      const t = r.analysis.totals ?? {};
+      const kcal = Number(t.calories) || 0;
+      if (kcal < 40 || kcal > 900) continue;
+      if ((Number(t.protein_g) >= 5 && (Number(t.protein_g) / kcal) * 100 >= 3) || (Number(t.fiber_g) >= 3 && (Number(t.fiber_g) / kcal) * 100 >= 1.5)) todo.push(r);
+    }
+  }
+  const rows = todo.slice(0, LIMIT);
+  const batches: IdeaRow[][] = [];
+  for (let i = 0; i < rows.length; i += BATCH) batches.push(rows.slice(i, i + BATCH));
+  log(`price: ${rows.length} dishes in ${batches.length} batches of ${BATCH} · ${RPM} calls/min`);
+  if (DRY) return;
+
+  let total = 0;
+  for (const [n, batch] of batches.entries()) {
+    let results: { i: number; r: number }[];
+    try {
+      results = await generateJson(pricePrompt(batch), PRICE_SCHEMA);
+    } catch (err) {
+      if (err instanceof QuotaExhausted) throw err;
+      log(`  batch ${n + 1}/${batches.length}: skipped (${(err as Error).message.slice(0, 120)})`);
+      continue;
+    }
+    for (const [j, r] of batch.entries()) {
+      const rupees = Math.round(Number(results.find((x) => Number(x.i) === j + 1)?.r));
+      if (!(rupees >= 3 && rupees <= 1500) || skipped.has(r.cache_key)) continue;
+      const { error } = await db.from("analysis_cache").update({ price_inr: rupees }).eq("cache_key", r.cache_key);
+      if (error) throw new Error(`Saving prices failed: ${error.message}`);
+      total++;
+    }
+    log(`  batch ${n + 1}/${batches.length}: total ${total}`);
+  }
+  log(`price: done (${total} rows)`);
+}
+
 // ─── Step: embed ────────────────────────────────────────────
 
 /** The free embedding quota counts each text, so send small batches and wait out per-minute limits. */
@@ -504,6 +653,8 @@ async function main() {
     if (STEPS.includes("seed")) await seed(existing);
     if (STEPS.includes("generate")) await generate(catalog);
     if (STEPS.includes("nutrition")) await nutrition(catalog, existing);
+    if (STEPS.includes("diet")) await diet();
+    if (STEPS.includes("price")) await price();
   } catch (err) {
     if (!(err instanceof QuotaExhausted)) throw err;
     log(`Daily AI quota reached; stopping here. Re-run tomorrow to continue (finished work is saved). ${err.message}`);
