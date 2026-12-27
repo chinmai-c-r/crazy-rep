@@ -23,7 +23,8 @@ export const aiInsightSchema = z.object({
 
 export type AiInsightDraft = z.infer<typeof aiInsightSchema>;
 
-export type InsightFood = { name: string; serving: string; rupees: number; kcal: number; protein_g: number; fiber_g: number };
+/** `rupees` is null when no price is known for the dish; `region` when it isn't just "Indian". */
+export type InsightFood = { name: string; serving: string; rupees: number | null; kcal: number; protein_g: number; fiber_g: number; region?: string };
 
 /** What is stored and shown: the draft with food ids swapped for the real foods. */
 export type AiInsight = Omit<AiInsightDraft, "focus"> & {

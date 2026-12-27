@@ -6,8 +6,7 @@ import { useState } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { useAiInsight } from "@/lib/ai-insight-client";
 import type { AiInsight } from "@/lib/ai-insight-schema";
-import { cheapestFix, variedFor, type Need } from "@/lib/food-ideas";
-import { dietOf } from "@/lib/diet";
+import { useFoodIdeas } from "@/lib/food-ideas-client";
 import { useInsightDays } from "@/lib/insight-days";
 import { adaptiveTarget, fiberTarget, finishedDays, loggingStreak, nutrientGaps, SODIUM_LIMIT_MG, weeklyRecap, weekDots, weekendPattern, type DayTotals, type Gap } from "@/lib/insights";
 import { useProfile } from "@/lib/hooks";
@@ -38,7 +37,6 @@ export default function InsightsCard() {
   const gaps = nutrientGaps(week, profile);
   const pattern = weekendPattern(done);
   const adaptive = profile.sex ? adaptiveTarget({ days, goal: profile.goal, sex: profile.sex, calorieGoal: profile.calorie_goal, weeklyRateKg: profile.weekly_rate_kg ?? null }) : null;
-  const diet = dietOf(profile);
   if (streak.current === 0 && recap.daysLogged === 0) return null;
 
   const calPct = Math.round((recap.avgCalories / profile.calorie_goal) * 100);
@@ -106,7 +104,7 @@ export default function InsightsCard() {
           <div className="grid gap-3">
             <p className="text-xs font-bold tracking-[0.16em] text-muted-foreground uppercase">{ai.insight ? "The numbers" : "What to work on"}</p>
             {gaps.map((g) => (
-              <GapRow key={g.nutrient} gap={g} diet={diet} more={more} compact={Boolean(ai.insight)} />
+              <GapRow key={g.nutrient} gap={g} more={more} compact={Boolean(ai.insight)} />
             ))}
           </div>
         )}
@@ -142,7 +140,7 @@ export default function InsightsCard() {
           )}
           <p className="text-xs text-muted-foreground">
             The numbers are worked out from your logs each time you open Today, using finished days only. The coach note above is written by AI once a day from those numbers. It isn&apos;t medical advice.
-            Prices are rough, for one serving, and change by city and season.
+            Food ideas come from the app&apos;s dish database for your diet, and any price is a rough estimate for one serving. Diet tags are worked out from dish names, so with a vegan diet, check for ghee or dairy.
           </p>
         </div>
       </CardContent>
@@ -181,13 +179,13 @@ function Bar({ pct, tone }: { pct: number; tone: string }) {
   );
 }
 
-function GapRow({ gap, diet, more, compact }: { gap: Gap; diet: ReturnType<typeof dietOf>; more: boolean; compact: boolean }) {
-  const need: Need | null = gap.nutrient === "sodium" ? null : gap.nutrient;
+function GapRow({ gap, more, compact }: { gap: Gap; more: boolean; compact: boolean }) {
+  const need = gap.nutrient === "sodium" ? null : gap.nutrient;
   const low = gap.kind === "low";
   const pct = Math.round((gap.avg / gap.target) * 100);
   const deficit = low ? gap.target - gap.avg : 0;
-  const fix = need ? cheapestFix(need, deficit, diet) : null;
-  const picks = need && !compact ? variedFor(need, diet, { limit: more ? 9 : 4 }) : [];
+  const { foods, fix } = useFoodIdeas(need, { limit: compact ? 1 : more ? 9 : 4, deficit });
+  const picks = compact ? [] : foods;
   const key = need === "protein" ? "protein_g" : "fiber_g";
 
   return (
@@ -208,15 +206,16 @@ function GapRow({ gap, diet, more, compact }: { gap: Gap; diet: ReturnType<typeo
       {!compact && <p>{gap.tip}</p>}
       {fix && (
         <p className="rounded-xl bg-primary/10 px-3 py-2">
-          <b>Cheapest fix:</b> {fix.servings} × {fix.food.name} ({fix.food.serving}) a day gives about {fix.gives} g {need}
-          {fix.short ? ", which closes most of the gap" : ", enough to close it"}, for about ₹{fix.rupees}.
+          <b>Easy fix:</b> {fix.servings} × {fix.food.name} ({fix.food.serving}) a day gives about {fix.gives} g {need}
+          {fix.short ? ", which closes most of the gap" : ", enough to close it"}
+          {fix.rupees !== null ? `, for about ₹${fix.rupees}` : ""}.
         </p>
       )}
       {picks.length > 0 && (
         <ul className="flex flex-wrap gap-1.5">
           {picks.map((f) => (
             <li key={f.name} className="rounded-full border bg-muted/40 px-2.5 py-1 text-xs">
-              <b>{f.name}</b>{f.region ? ` (${f.region})` : ""} · {f[key]} g · {f.kcal} kcal · ~₹{f.rupees}
+              <b>{f.name}</b>{f.region ? ` (${f.region})` : ""} · {f[key]} g · {f.kcal} kcal{f.rupees !== null ? ` · ~₹${f.rupees}` : ""}
             </li>
           ))}
         </ul>
@@ -263,7 +262,7 @@ function AiPanel({ insight, generatedAt }: { insight: AiInsight; generatedAt?: s
               <ul className="flex flex-wrap gap-1.5">
                 {f.foods.map((food) => (
                   <li key={food.name} className="rounded-full border bg-muted/40 px-2.5 py-1 text-xs">
-                    <b>{food.name}</b> · {food.protein_g} g protein · {food.fiber_g} g fiber · {food.kcal} kcal · ~₹{food.rupees}
+                    <b>{food.name}</b>{food.region ? ` (${food.region})` : ""} · {food.protein_g} g protein · {food.fiber_g} g fiber · {food.kcal} kcal{food.rupees !== null ? ` · ~₹${food.rupees}` : ""}
                   </li>
                 ))}
               </ul>

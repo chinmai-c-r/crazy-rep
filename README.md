@@ -24,7 +24,7 @@ Snap a photo of your meal and get calories, protein, carbs, fat, fiber, sugar, s
 - **Add missed items**: on the results screen (and when editing a logged meal), type an item the way you'd say it ("2 rotis", "1 cup rice", "paneer 100g"). It's looked up like the meal name: saved results, vector search, USDA, then AI.
 - **Meal reminders**: push notifications at breakfast, lunch and dinner (times are set per user in Profile, in their own timezone). Skipped when that meal is already logged. Sent by `pg_cron` calling the app once an hour. Needs one-time setup, see below.
 - **Offline reading**: the app opens without a connection and shows the last data it fetched (today, the last 7 days of history, saved coach chats, the profile). Logging, editing and the coach are paused until the connection returns. Themes still work offline.
-- **Insights on Today**: a logging streak, and the nutrients you've missed or overshot over the last 7 days (protein, fiber, sodium) with a mix of Indian foods and dishes (everyday, regional and restaurant) and rough ₹ prices (`lib/food-ideas.ts`, filtered by your diet).
+- **Insights on Today**: a logging streak, and the nutrients you've missed or overshot over the last 7 days (protein, fiber, sodium) with dishes from the app's own food database (`analysis_cache`: INDB, the dish catalog and popular logged dishes), picked for your diet, spread across regions and, where known, with a rough ₹ price (`lib/food-ideas.ts`).
 - **AI coach note on Today**: the first time you open Today each day, one Gemini call writes a short note (headline, wins, up to three things to work on) from numbers our own code works out: finished days only, gaps, streak, weekend pattern and the dishes you ate most. The model can only name foods from `lib/food-ideas.ts` by id, so prices and nutrients always come from our list. It's saved in `daily_insights` (migration `20261111000000_daily_insights.sql`) and rewritten at most 3 times a day, only if your numbers changed. With under 3 logged days, or if the AI is busy, the rule-based card shows on its own.
 - **Adaptive calorie target** (Profile → Targets): after 14 logged days and a few weigh-ins over two weeks, it works out what you really burn from your intake and weight trend and suggests a new calorie goal (one step of at most 300 kcal, never under the safe minimum). You choose whether to use it.
 - **Sunday recap**: a push at 7 pm local time on Sundays with days logged, average calories, protein goal days and weight change. Uses the same hourly job as meal reminders; needs migration `20261110000000_weekly_recap.sql`. Switch it off in Profile → Prefs.
@@ -285,3 +285,12 @@ npm run build   # production build
 npm run start   # serve the production build
 npm run lint    # ESLint
 ```
+
+## Food ideas (diet and price)
+
+Suggestions on Today, in the AI note and from the coach come from `analysis_cache`, not a list in the code. Two columns make that safe and useful:
+
+- `diet`: vegan, vegetarian, eggetarian or non_vegetarian. Dish names mix English with many Indian languages, so a keyword list can't be trusted for someone's diet. `npm run food:enrich` asks Gemini to classify each dish and also runs `lib/food-diet.ts` over the name; **the stricter answer wins**. A dish without a diet is never suggested, so run it again after new dishes are added.
+- `price_inr`: a rough price for one serving, also estimated by `npm run food:enrich`. Optional: shown only when known, and the coach only filters by price when you ask for a budget.
+
+Order for a fresh database: apply migration `20261112000000_food_ideas.sql`, then run `npm run food:enrich` (add `-- --dry-run` to see the counts first). It resumes where it stopped if a free-tier quota runs out. "Vegan" is the least certain label: ghee and dairy are not always visible in a dish name.

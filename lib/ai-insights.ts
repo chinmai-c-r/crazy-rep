@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { aiInsightSchema, type AiInsight, type AiInsightDraft } from "./ai-insight-schema";
-import { cheapestFix, FOOD_IDEAS, tierOf, type FoodIdea } from "./food-ideas";
+import { fixFrom, foodsFor, type FoodIdea } from "./food-ideas";
 import { localDate } from "./coach";
 import { DIET_PROMPT, dietOf } from "./diet";
 import { COACH_MODELS, getAI, isRetryable, thinkingFor } from "./gemini";
@@ -23,7 +23,9 @@ const round = (n: number, step: number) => Math.round(n / step) * step;
 const weekday = (day: string) => new Date(`${day}T00:00:00Z`).toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" });
 
 /** Everything the model is told, worked out by our own code. The model only words it. */
-export function buildFacts(profile: Profile, all: DayTotals[], today: string, mealNames: { name: string; times: number }[]) {
+export type Pool = { protein: FoodIdea[]; fiber: FoodIdea[] };
+
+export function buildFacts(profile: Profile, all: DayTotals[], today: string, mealNames: { name: string; times: number }[], pool: Pool) {
   const done = finishedDays(all, today);
   const week = done.slice(-7);
   const goals = { calorie_goal: profile.calorie_goal, protein_goal_g: profile.protein_goal_g };
@@ -32,8 +34,8 @@ export function buildFacts(profile: Profile, all: DayTotals[], today: string, me
 
   const diet = dietOf(profile);
   const gaps = nutrientGaps(week, goals).map((g) => {
-    const fix = g.kind === "low" && g.nutrient !== "sodium" ? cheapestFix(g.nutrient, g.target - g.avg, diet) : null;
-    return { ...g, cheapest_fix: fix ? `${fix.servings} x ${fix.food.name} (${fix.food.serving}) gives about ${fix.gives} g for about Rs ${fix.rupees}` : null };
+    const fix = g.kind === "low" && g.nutrient !== "sodium" ? fixFrom(pool[g.nutrient][0], g.nutrient, g.target - g.avg) : null;
+    return { ...g, easy_fix: fix ? `${fix.servings} x ${fix.food.name} (${fix.food.serving}) gives about ${fix.gives} g${fix.rupees !== null ? ` for about Rs ${fix.rupees}` : ""}` : null };
   });
   const adaptive = profile.sex ? adaptiveTarget({ days: all, goal: profile.goal, sex: profile.sex, calorieGoal: profile.calorie_goal, weeklyRateKg: profile.weekly_rate_kg ?? null }) : null;
 
@@ -66,9 +68,10 @@ export const hashFacts = (f: NonNullable<Facts>) =>
     .digest("hex")
     .slice(0, 32);
 
-/** The foods the model may name: the ones this person's diet allows, as short ids. */
-function allowedFoods(diet: ReturnType<typeof dietOf>) {
-  return FOOD_IDEAS.filter((f) => ({ vegan: 0, vegetarian: 1, eggetarian: 2, non_vegetarian: 3 })[f.diet] <= ({ vegan: 0, vegetarian: 1, eggetarian: 2, non_vegetarian: 3 })[diet]).map((f, i) => ({ id: `f${i + 1}`, food: f }));
+/** The dishes the model may name, as short ids: the ones food ideas found for this person's diet. */
+function listPool(pool: Pool) {
+  const seen = new Set<string>();
+  return [...pool.protein, ...pool.fiber].filter((f) => !seen.has(f.name) && seen.add(f.name)).map((food, i) => ({ id: `f${i + 1}`, food }));
 }
 
 const SYSTEM = (diet: ReturnType<typeof dietOf>, today: string) => `You write the daily insight card in Crazy Rep, a calorie tracker for people in India. Today is ${today}.
@@ -79,7 +82,7 @@ Rules:
 - Name foods only by their id from AVAILABLE_FOODS (in food_ids). Never write a price or a nutrient amount for a food yourself: the app adds those. You may mention a food by name in the text, but only one that is in AVAILABLE_FOODS or that appears in most_eaten_meals_this_week.
 - Be warm, specific and short. Plain English with simple words. Never shame, never use "should" more than once.
 - Tie advice to what they actually ate: use dish names from most_eaten_meals_this_week ("your idli breakfast") when it makes the advice concrete.
-- Suggest all-round Indian food from across regions: everyday home dishes, regional specialities (Karnataka, Andhra, Kerala, Gujarat, Punjab, Bengal and so on) and restaurant favourites, not only cheap staples. Mix them. Don't assume a tight budget, and don't call a food cheap or expensive in your text: the app shows each price. Include at most one budget-friendly option per focus item.
+- Suggest all-round Indian food from across regions: everyday home dishes, regional specialities and restaurant favourites, not only cheap staples. Mix them. Don't assume a tight budget, and don't call a food cheap or expensive in your text: the app shows a price when it knows one.
 - Prefer foods that fit what they already eat (a South Indian breakfast eater gets South Indian ideas) over generic advice.
 - "wins" are real things going well in FACTS (can be empty). "focus" is at most 3 things to work on, most important first, only where FACTS shows a real gap, a weekend/weekday difference, an off-pace weight, or a suggested calorie goal change. It can be empty when things are on track.
 - For the goal "lose", don't push eating more calories unless the week is far under goal. For "gain", the opposite.
@@ -93,7 +96,7 @@ async function draft(facts: NonNullable<Facts>, foods: { id: string; food: FoodI
   const deadline = Date.now() + TOTAL_BUDGET_MS;
   const schema = z.toJSONSchema(aiInsightSchema) as Record<string, unknown>;
   delete schema.$schema;
-  const listing = foods.map(({ id, food }) => `${id}: ${food.name}${food.region ? ` [${food.region}]` : ""} (${food.serving}), ${food.protein_g} g protein, ${food.fiber_g} g fiber, ${food.kcal} kcal, ${tierOf(food)} price`).join("\n");
+  const listing = foods.map(({ id, food }) => `${id}: ${food.name}${food.region ? ` [${food.region}]` : ""} (${food.serving}), ${food.protein_g} g protein, ${food.fiber_g} g fiber, ${food.kcal} kcal`).join("\n");
   const text = `FACTS:\n${JSON.stringify(facts)}\n\nAVAILABLE_FOODS:\n${listing}`;
   let lastError: unknown;
 
@@ -135,7 +138,7 @@ function resolve(d: AiInsightDraft, foods: { id: string; food: FoodIdea }[]): Ai
       foods: (rest.topic === "protein" || rest.topic === "fiber" ? [...new Set(food_ids)] : [])
         .map((id) => byId.get(id))
         .filter((f): f is FoodIdea => Boolean(f))
-        .map((f) => ({ name: f.name, serving: f.serving, rupees: f.rupees, kcal: f.kcal, protein_g: f.protein_g, fiber_g: f.fiber_g })),
+        .map((f) => ({ name: f.name, serving: f.serving, rupees: f.rupees, kcal: f.kcal, protein_g: f.protein_g, fiber_g: f.fiber_g, ...(f.region ? { region: f.region } : {}) })),
     })),
   };
 }
@@ -170,7 +173,10 @@ export async function insightFor(opts: { db: SupabaseClient; admin: SupabaseClie
   }
   const names = [...counts.values()].sort((a, b) => b.times - a.times).slice(0, 15);
 
-  const facts = buildFacts(profile, all, today, names);
+  const diet = dietOf(profile);
+  const [protein, fiber] = await Promise.all([foodsFor("protein", diet, { limit: 10 }), foodsFor("fiber", diet, { limit: 10 })]);
+  const pool: Pool = { protein, fiber };
+  const facts = buildFacts(profile, all, today, names, pool);
   const saved = existing as { payload: AiInsight; input_hash: string; generations: number; updated_at: string } | null;
   if (!facts) return { day: today, insight: saved?.payload ?? null, reason: saved ? undefined : "not-enough-data", generatedAt: saved?.updated_at };
 
@@ -178,7 +184,7 @@ export async function insightFor(opts: { db: SupabaseClient; admin: SupabaseClie
   if (saved && saved.input_hash === hash) return { day: today, insight: saved.payload, generatedAt: saved.updated_at };
   if (saved && saved.generations >= MAX_GENERATIONS) return { day: today, insight: saved.payload, reason: "stale", generatedAt: saved.updated_at };
 
-  const foods = allowedFoods(facts.person.diet);
+  const foods = listPool(pool);
   try {
     const insight = resolve(await draft(facts, foods, today), foods);
     const now = new Date().toISOString();

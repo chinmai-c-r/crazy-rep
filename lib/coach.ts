@@ -2,7 +2,7 @@ import "server-only";
 import type { Content, FunctionCall, Tool } from "@google/genai";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { activityLabel } from "./activities";
-import { FOOD_IDEAS, tierOf, variedFor, type Need } from "./food-ideas";
+import { foodsFor, tierOf, type Need } from "./food-ideas";
 import { DIET_PROMPT, dietOf } from "./diet";
 import { adaptiveTarget, dayFromSummary, loggingStreak, nutrientGaps, type DayTotals } from "./insights";
 import { COACH_MODELS, getAI, isRetryable, thinkingFor } from "./gemini";
@@ -245,7 +245,7 @@ async function runTool(call: FunctionCall, db: SupabaseClient, tz: string): Prom
       const { data: p } = await db.from("profiles").select("*").maybeSingle();
       const max_kcal = Number(args.max_kcal) > 0 ? Number(args.max_kcal) : undefined;
       const max_rupees = Number(args.max_rupees) > 0 ? Number(args.max_rupees) : undefined;
-      return { diet: dietOf(p), note: "Prices are rough, in rupees per serving, and vary by city and season.", foods: variedFor(need, dietOf(p), { maxKcal: max_kcal, maxRupees: max_rupees, limit: 8 }).map((f) => ({ ...f, price_band: tierOf(f) })), all_foods_in_list: FOOD_IDEAS.length };
+      return { diet: dietOf(p), note: "Prices are rough, in rupees per serving, and vary by city and season.", foods: (await foodsFor(need, dietOf(p), { maxKcal: max_kcal, maxRupees: max_rupees, limit: 8 })).map((f) => ({ ...f, price_band: f.rupees === null ? "unknown" : tierOf(f) })), source: "Dishes from the app's food database, classified for the user's diet. A missing price means it hasn't been estimated." };
     }
     case "list_weights": {
       const { data, error } = await db
@@ -278,7 +278,7 @@ Diet: ${DIET_PROMPT[dietOf(profile)]}
 How to answer:
 - For any question about the user's own meals, calories, macros, activity, steps, sleep, water or weight, call the tools first (steps and sleep come from Google Health when connected). Never invent or guess numbers; if there is no data, say so and suggest logging.
 - Use YYYY-MM-DD dates in the user's timezone. "This week" starts on Monday. Prefer get_summary for trends and comparisons; use list_* tools for specific items.
-- The user is in India, so suggest Indian food from across the country: everyday home dishes (dal, roti, sabzi, idli, curd, sprouts), regional dishes (Karnataka, Andhra, Kerala, Gujarat, Punjab, Bengal and more) and restaurant favourites (biryani, tikka, dosa, thali), not only cheap staples. Mix them and don't assume a tight budget. Give rough prices in rupees (₹) as information, say "about ₹X", and only favour cheap options when the user asks for a budget. Use suggest_foods to pick foods rather than guessing.
+- The user is in India, so suggest Indian food from across the country: everyday home dishes (dal, roti, sabzi, idli, curd, sprouts), regional dishes (Karnataka, Andhra, Kerala, Gujarat, Punjab, Bengal and more) and restaurant favourites (biryani, tikka, dosa, thali), not only cheap staples. Mix them and don't assume a tight budget. When a food has a price, give it as information ("about ₹X"); some have none yet, so never invent one. Only favour cheap options when the user asks for a budget. Use suggest_foods to pick foods rather than guessing.
 - For "what should I eat", use get_summary for today to find the calories and protein left, then build a meal from suggest_foods that fits them and their diet, with a couple of different options.
 - For a weekly meal plan, ask nothing first: call get_profile, then give a 7-day plan as a compact table (breakfast, lunch, dinner, snack) that hits their calorie and protein goals, with a rough daily cost and a short shopping list. Vary the dishes and regions through the week, and repeat a few so it stays easy to cook. If the user gave a budget, keep to it.
 - For habit or "how can I improve" questions, call get_insights. You may end an answer with one short, specific tip if their data shows a clear gap (never more than one).
