@@ -1,6 +1,8 @@
 "use client";
 
 import { motion, useReducedMotion } from "framer-motion";
+import { ArrowRight } from "lucide-react";
+import Link from "next/link";
 import { useEffect, useId, useRef, useState } from "react";
 import { fmt } from "@/lib/nutrition";
 import { flatTile } from "@/lib/ui";
@@ -40,11 +42,26 @@ export function visibleLabels(labels: string[], width: number) {
   return shown;
 }
 
-export function CaloriesChart({ points, goal }: { points: CalPoint[]; goal: number }) {
+export function CaloriesChart({ points, goal, kind = "day" }: { points: CalPoint[]; goal: number; kind?: "day" | "week" | "month" }) {
   const reduce = useReducedMotion() ?? false;
   const [hover, setHover] = useState<number | null>(null);
+  // The bar whose popover is open: set by a click, closed by clicking elsewhere or pressing Escape
+  const [open, setOpen] = useState<number | null>(null);
   const plot = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(320);
+  useEffect(() => {
+    if (open === null) return;
+    const away = (e: PointerEvent) => {
+      if (!plot.current?.contains(e.target as Node)) setOpen(null);
+    };
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(null);
+    document.addEventListener("pointerdown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
   useEffect(() => {
     const el = plot.current;
     if (!el) return;
@@ -70,6 +87,7 @@ export function CaloriesChart({ points, goal }: { points: CalPoint[]; goal: numb
         <div className="pointer-events-none absolute inset-x-0 z-10 border-t-[1.5px] border-dashed border-foreground/40" style={{ top: `${(1 - goal / max) * 100}%` }}>
           <span className="absolute -top-5 right-0 rounded-full bg-card px-2 text-xs text-muted-foreground">Goal {fmt(goal)}</span>
         </div>
+        {open !== null && points[open] && <BarPopover point={points[open]} index={open} count={points.length} pct={(points[open].kcal / max) * 100} goal={goal} kind={kind} />}
         {points.map((pt, i) => {
           const over = pt.kcal > goal * 1.1;
           return (
@@ -78,7 +96,10 @@ export function CaloriesChart({ points, goal }: { points: CalPoint[]; goal: numb
               className="group flex h-full min-w-0 flex-1 items-end justify-center"
               onMouseEnter={() => setHover(i)}
               onFocus={() => setHover(i)}
-              onClick={() => setHover(i)}
+              onClick={() => {
+                setHover(i);
+                setOpen(open === i ? null : i);
+              }}
               aria-label={`${pt.title}: ${fmt(pt.kcal)} kcal`}
             >
               <motion.span
@@ -105,6 +126,29 @@ export function CaloriesChart({ points, goal }: { points: CalPoint[]; goal: numb
         ))}
       </div>
       <PointPanel point={p} goal={goal} />
+    </div>
+  );
+}
+
+/** Floats above the hovered bar. Its padding bridges the gap to the bar, so the pointer can travel up to the link. */
+function BarPopover({ point, index, count, pct, goal, kind }: { point: CalPoint; index: number; count: number; pct: number; goal: number; kind: "day" | "week" | "month" }) {
+  const frac = (index + 0.5) / Math.max(count, 1);
+  const align = frac < 0.2 ? "0%" : frac > 0.8 ? "-100%" : "-50%";
+  return (
+    <div
+      className="absolute z-20 pb-2"
+      style={{ left: `${frac * 100}%`, bottom: `min(${pct}%, calc(100% - 6.5rem))`, transform: `translateX(${align})` }}
+    >
+      <div className="w-48 rounded-2xl border bg-popover p-3 text-popover-foreground shadow-lg animate-in fade-in zoom-in-95">
+        <p className="truncate text-xs text-muted-foreground">{point.title}</p>
+        <p className="text-sm">
+          <b className="font-heading text-lg font-normal">{fmt(point.kcal)}</b> kcal · {goal ? Math.round((point.kcal / goal) * 100) : 0}%
+        </p>
+        <Link href={`/dashboard?date=${point.key}`} className="mt-2 flex items-center justify-between rounded-full bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground">
+          {kind === "day" ? "View this day" : `View first day of ${kind}`}
+          <ArrowRight className="size-3.5" />
+        </Link>
+      </div>
     </div>
   );
 }

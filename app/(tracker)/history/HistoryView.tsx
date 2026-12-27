@@ -295,7 +295,7 @@ export default function HistoryView() {
       <Card className="rounded-3xl">
         <CardContent className="grid grid-cols-[minmax(0,1fr)] gap-4">
           <SectionTitle>Calories vs goal{unit}</SectionTitle>
-          {pending ? <BarChartSkeleton /> : <CaloriesChart goal={goal} points={view.points} />}
+          {pending ? <BarChartSkeleton /> : <CaloriesChart goal={goal} points={view.points} kind={bucket} />}
         </CardContent>
       </Card>
 
