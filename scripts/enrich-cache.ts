@@ -25,7 +25,8 @@
  *
  * Inputs: data/indian-foods.json, data/dish-catalog.json, data/dish-catalog.generated.json
  * Needs .env.local: NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SECRET_KEY, GEMINI_API_KEY
- * With --provider autodesk (diet and price steps only): APS_CLIENT_ID, APS_CLIENT_SECRET, APS_AI_ENDPOINT instead of GEMINI_API_KEY
+ * With --provider autodesk (diet and price steps only): APS_AI_ENDPOINT plus either APS_ACCESS_TOKEN (an hour-long token you already have)
+ * or APS_CLIENT_ID and APS_CLIENT_SECRET (the script gets one token and reuses it), instead of GEMINI_API_KEY
  */
 import { createClient } from "@supabase/supabase-js";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -81,7 +82,7 @@ const DATA = (f: string) => join(ROOT, "data", f);
 const GENERATED_FILE = DATA("dish-catalog.generated.json");
 
 if (PROVIDER === "autodesk" && STEPS.some((st) => !["diet", "price"].includes(st))) throw new Error("--provider autodesk only supports --steps diet,price (the other steps use Gemini embeddings and nutrition)");
-const REQUIRED = ["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SECRET_KEY", ...(PROVIDER === "autodesk" ? ["APS_CLIENT_ID", "APS_CLIENT_SECRET", "APS_AI_ENDPOINT"] : ["GEMINI_API_KEY"])];
+const REQUIRED = ["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SECRET_KEY", ...(PROVIDER === "autodesk" ? process.env.APS_ACCESS_TOKEN ? ["APS_AI_ENDPOINT"] : ["APS_CLIENT_ID", "APS_CLIENT_SECRET", "APS_AI_ENDPOINT"] : ["GEMINI_API_KEY"])];
 for (const key of REQUIRED) {
   if (!process.env[key]) throw new Error(`Missing ${key} (set it in .env.local)`);
 }
@@ -164,6 +165,8 @@ async function fetchApsToken() {
 
 /** A token reused until a minute before it expires. Parallel callers share one request instead of each asking. */
 async function apsAccessToken() {
+  // A token passed in (valid for about an hour) is used as it is, so a run needs no credentials or token requests at all
+  if (process.env.APS_ACCESS_TOKEN) return process.env.APS_ACCESS_TOKEN;
   if (apsToken && apsToken.expiresAt > Date.now() + 60_000) return apsToken.value;
   apsTokenPending ??= fetchApsToken().finally(() => (apsTokenPending = null));
   return apsTokenPending;
@@ -192,6 +195,9 @@ async function generateJsonAutodesk<T>(prompt: string, schema: object): Promise<
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(90_000),
       });
+      if ((res.status === 401 || res.status === 403) && process.env.APS_ACCESS_TOKEN) {
+        throw new Error(`Autodesk AI refused APS_ACCESS_TOKEN (${res.status}); it has probably expired (they last about an hour). Get a new one and run again.`);
+      }
       if (res.status === 401 || res.status === 403) {
         apsToken = null; // expired or revoked: get a new one and try again
         lastError = `auth ${res.status}`;
