@@ -2,7 +2,7 @@ import "server-only";
 import type { Content, FunctionCall, Tool } from "@google/genai";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { activityLabel } from "./activities";
-import { BUDGET_FOODS, cheapestFor, type Need } from "./budget-foods";
+import { FOOD_IDEAS, tierOf, variedFor, type Need } from "./food-ideas";
 import { DIET_PROMPT, dietOf } from "./diet";
 import { adaptiveTarget, dayFromSummary, loggingStreak, nutrientGaps, type DayTotals } from "./insights";
 import { COACH_MODELS, getAI, isRetryable, thinkingFor } from "./gemini";
@@ -130,15 +130,15 @@ const TOOLS: Tool[] = [
         parametersJsonSchema: { type: "object", properties: {} },
       },
       {
-        name: "suggest_budget_foods",
+        name: "suggest_foods",
         description:
-          "Cheap, everyday Indian foods that fit the user's diet, ranked by how much protein or fiber they give per rupee, with rough prices in rupees (they vary by city and season). Use this for any 'what should I eat', 'high protein', 'meal plan' or 'on a budget' request, and build meals from these foods.",
+          "Indian foods and dishes that fit the user's diet, from everyday home food to regional and restaurant dishes, most nutritious per calorie first and mixed across price bands, with rough prices in rupees (they vary by city and season). Use this for any 'what should I eat', 'high protein' or 'meal plan' request and build meals from these foods. Only pass max_rupees if the user asks for a budget.",
         parametersJsonSchema: {
           type: "object",
           properties: {
             need: { type: "string", enum: ["protein", "fiber"], description: "Which nutrient to maximise per rupee" },
             max_kcal: { type: "integer", description: "Only foods up to this many kcal per serving (use the calories the user has left)" },
-            max_rupees: { type: "integer", description: "Only foods up to this price per serving" },
+            max_rupees: { type: "integer", description: "Only foods up to this price per serving. Leave out unless the user asked for a budget." },
           },
           required: ["need"],
         },
@@ -156,7 +156,7 @@ type Args = Record<string, unknown>;
 
 async function runTool(call: FunctionCall, db: SupabaseClient, tz: string): Promise<Record<string, unknown>> {
   const args = (call.args ?? {}) as Args;
-  const needsRange = !["get_profile", "get_insights", "suggest_budget_foods"].includes(call.name ?? "");
+  const needsRange = !["get_profile", "get_insights", "suggest_foods"].includes(call.name ?? "");
   if (needsRange && (!isDate(args.start_date) || !isDate(args.end_date) || args.end_date < args.start_date)) {
     return { error: "start_date and end_date must be valid YYYY-MM-DD dates with start <= end" };
   }
@@ -240,12 +240,12 @@ async function runTool(call: FunctionCall, db: SupabaseClient, tz: string): Prom
         adaptive_calorie_goal: adaptive ?? "Not enough data yet (needs 14 logged days and a few weigh-ins over two weeks), or the goal is already close.",
       };
     }
-    case "suggest_budget_foods": {
+    case "suggest_foods": {
       const need: Need = args.need === "fiber" ? "fiber" : "protein";
       const { data: p } = await db.from("profiles").select("*").maybeSingle();
       const max_kcal = Number(args.max_kcal) > 0 ? Number(args.max_kcal) : undefined;
       const max_rupees = Number(args.max_rupees) > 0 ? Number(args.max_rupees) : undefined;
-      return { diet: dietOf(p), note: "Prices are rough, in rupees per serving, and vary by city and season.", foods: cheapestFor(need, dietOf(p), { maxKcal: max_kcal, maxRupees: max_rupees, limit: 8 }), all_foods_in_list: BUDGET_FOODS.length };
+      return { diet: dietOf(p), note: "Prices are rough, in rupees per serving, and vary by city and season.", foods: variedFor(need, dietOf(p), { maxKcal: max_kcal, maxRupees: max_rupees, limit: 8 }).map((f) => ({ ...f, price_band: tierOf(f) })), all_foods_in_list: FOOD_IDEAS.length };
     }
     case "list_weights": {
       const { data, error } = await db
@@ -278,9 +278,9 @@ Diet: ${DIET_PROMPT[dietOf(profile)]}
 How to answer:
 - For any question about the user's own meals, calories, macros, activity, steps, sleep, water or weight, call the tools first (steps and sleep come from Google Health when connected). Never invent or guess numbers; if there is no data, say so and suggest logging.
 - Use YYYY-MM-DD dates in the user's timezone. "This week" starts on Monday. Prefer get_summary for trends and comparisons; use list_* tools for specific items.
-- The user is in India, so default to Indian foods and home-style cooking (dal, roti, sabzi, idli, curd, sprouts, eggs, paneer, chana, soya) and give prices in rupees (₹). Keep suggestions affordable: lean on cheap staples, say roughly what a serving costs, and only mention pricier items (paneer, chicken, nuts) as an option, not the default. Prices are estimates, so say "about ₹X". Use suggest_budget_foods to pick foods rather than guessing.
-- For "what should I eat", use get_summary for today to find the calories and protein left, then build a meal from suggest_budget_foods that fits them and their diet.
-- For a weekly meal plan, ask nothing first: call get_profile, then give a 7-day plan as a compact table (breakfast, lunch, dinner, snack) that hits their calorie and protein goals, with a rough daily cost and a short shopping list. Repeat meals across days to keep it cheap and simple.
+- The user is in India, so suggest Indian food from across the country: everyday home dishes (dal, roti, sabzi, idli, curd, sprouts), regional dishes (Karnataka, Andhra, Kerala, Gujarat, Punjab, Bengal and more) and restaurant favourites (biryani, tikka, dosa, thali), not only cheap staples. Mix them and don't assume a tight budget. Give rough prices in rupees (₹) as information, say "about ₹X", and only favour cheap options when the user asks for a budget. Use suggest_foods to pick foods rather than guessing.
+- For "what should I eat", use get_summary for today to find the calories and protein left, then build a meal from suggest_foods that fits them and their diet, with a couple of different options.
+- For a weekly meal plan, ask nothing first: call get_profile, then give a 7-day plan as a compact table (breakfast, lunch, dinner, snack) that hits their calorie and protein goals, with a rough daily cost and a short shopping list. Vary the dishes and regions through the week, and repeat a few so it stays easy to cook. If the user gave a budget, keep to it.
 - For habit or "how can I improve" questions, call get_insights. You may end an answer with one short, specific tip if their data shows a clear gap (never more than one).
 - Keep answers short (about 150 words) unless the user asks for detail. Use markdown: short bullets, bold key numbers, and a small table for comparisons.
 - Give practical, evidence-based suggestions tied to the user's goals. When it helps, connect the dots between their sleep, steps, workouts and eating (for example short sleep and cravings, or a very active day and protein or calorie needs).

@@ -6,7 +6,7 @@ import { useState } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { useAiInsight } from "@/lib/ai-insight-client";
 import type { AiInsight } from "@/lib/ai-insight-schema";
-import { cheapestFix, cheapestFor, type Need } from "@/lib/budget-foods";
+import { cheapestFix, variedFor, type Need } from "@/lib/food-ideas";
 import { dietOf } from "@/lib/diet";
 import { useInsightDays } from "@/lib/insight-days";
 import { adaptiveTarget, fiberTarget, finishedDays, loggingStreak, nutrientGaps, SODIUM_LIMIT_MG, weeklyRecap, weekDots, weekendPattern, type DayTotals, type Gap } from "@/lib/insights";
@@ -187,7 +187,7 @@ function GapRow({ gap, diet, more, compact }: { gap: Gap; diet: ReturnType<typeo
   const pct = Math.round((gap.avg / gap.target) * 100);
   const deficit = low ? gap.target - gap.avg : 0;
   const fix = need ? cheapestFix(need, deficit, diet) : null;
-  const picks = need && !compact ? cheapestFor(need, diet, { limit: more ? 8 : 3 }) : [];
+  const picks = need && !compact ? variedFor(need, diet, { limit: more ? 9 : 4 }) : [];
   const key = need === "protein" ? "protein_g" : "fiber_g";
 
   return (
@@ -216,7 +216,7 @@ function GapRow({ gap, diet, more, compact }: { gap: Gap; diet: ReturnType<typeo
         <ul className="flex flex-wrap gap-1.5">
           {picks.map((f) => (
             <li key={f.name} className="rounded-full border bg-muted/40 px-2.5 py-1 text-xs">
-              <b>{f.name}</b> · {f[key]} g · {f.kcal} kcal · ~₹{f.rupees}
+              <b>{f.name}</b>{f.region ? ` (${f.region})` : ""} · {f[key]} g · {f.kcal} kcal · ~₹{f.rupees}
             </li>
           ))}
         </ul>
