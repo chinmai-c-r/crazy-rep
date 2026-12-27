@@ -1,6 +1,7 @@
 "use client";
 
-import { Loader2, Trash2 } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { CalendarPlus, Loader2, Trash2 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -17,7 +18,8 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Drawer, DrawerContent, DrawerDescription, DrawerFooter, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
-import { eatenAtFor, localDay } from "@/lib/day";
+import { dayLabel, eatenAtFor, localDay } from "@/lib/day";
+import { invalidateSummary } from "@/lib/hooks";
 import { syncMeal } from "@/lib/google-health-client";
 import { indexMeal } from "@/lib/meal-index-client";
 import { groupInsights, insightLabel, insightLines, isEdited, itemOf, parseInsights, quantityOf, stepEntry, toEntries, type AddedInsights, type ItemEntry } from "@/lib/item-qty";
@@ -34,6 +36,7 @@ import InsightGroups from "./InsightGroups";
 import MacroBar from "./MacroBar";
 import NutrientGrid from "./NutrientGrid";
 import { SectionTitle } from "./Page";
+import { cn } from "@/lib/utils";
 
 type Props = {
   meal: Meal | null;
@@ -68,6 +71,8 @@ function Body({ meal, imageUrl, onClose, onChange, onDelete, onAdd }: Props & { 
   const [adding, setAdding] = useState(false); // an item is being looked up
   const [addedInsights, setAddedInsights] = useState<AddedInsights>([]);
   const online = useOnline();
+  const qc = useQueryClient();
+  const [copying, setCopying] = useState(false);
 
   // Each detected item can be raised or lowered. Items are per serving; the saved nutrients include the saved servings.
   const [entries, setEntries] = useState<ItemEntry[]>(() => toEntries(meal.items ?? [], () => crypto.randomUUID()));
@@ -138,6 +143,36 @@ function Body({ meal, imageUrl, onClose, onChange, onDelete, onAdd }: Props & { 
     onClose();
   }
 
+  /** Logs what's on screen again as a new meal on another day (same meal type, servings, items and tips). The original isn't touched. */
+  async function copyToDay(day: string) {
+    const parsed = mealWriteSchema.safeParse({ ...shown, name: meal.name, servings, meal_type: mealType, place });
+    if (!parsed.success) return toast.error(parsed.error.issues[0]?.message);
+    setCopying(true);
+    const { data, error } = await createClient()
+      .from("meals")
+      .insert({
+        ...parsed.data,
+        eaten_at: eatenAtFor(day, mealType) ?? new Date().toISOString(),
+        source: meal.source,
+        health_score: meal.health_score,
+        confidence: meal.confidence,
+        items,
+        notes: insightText || null,
+      })
+      .select()
+      .single();
+    setCopying(false);
+    if (error) return toast.error(`Couldn't log it: ${error.message}`);
+    const made = data as Meal;
+    void syncMeal(made.id, "upsert");
+    void indexMeal(made.id);
+    // A copy for the day on screen shows up at once; for another day, the lists for that day load it when opened
+    if (localDay(new Date(made.eaten_at)) === localDay(new Date(meal.eaten_at))) onAdd(made);
+    void qc.invalidateQueries({ queryKey: ["meals"] });
+    void invalidateSummary(qc);
+    toast.success(`Logged again for ${dayLabel(day)}`);
+  }
+
   async function remove() {
     setDeleting(true);
     // Before the row goes: the Google Health entry id lives on it (the server only reads it and finishes the Google side afterwards)
@@ -190,6 +225,26 @@ function Body({ meal, imageUrl, onClose, onChange, onDelete, onAdd }: Props & { 
         <fieldset disabled={!online} className="contents">
           <PlacePicker value={place} onChange={setPlace} />
         </fieldset>
+
+        <label
+          className={cn(
+            "relative inline-flex h-11 w-fit items-center gap-2 rounded-full border px-4 text-sm font-semibold transition-colors",
+            !online || copying || busy ? "opacity-50" : "cursor-pointer bg-card/60 active:scale-[0.98]",
+          )}
+        >
+          {copying ? <Loader2 className="size-4 animate-spin" /> : <CalendarPlus className="size-4" aria-hidden />}
+          <span>Log this meal on another day</span>
+          {/* An invisible date input over the label opens the phone's own picker; picking a day logs the copy */}
+          <input
+            type="date"
+            max={localDay(new Date())}
+            value=""
+            disabled={!online || copying || busy}
+            onChange={(e) => e.target.value && void copyToDay(e.target.value)}
+            aria-label="Day to log this meal on"
+            className="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-default"
+          />
+        </label>
 
         <div className="grid gap-3">
           <MacroBar label="Protein" value={shown.protein_g} macro="protein" />
