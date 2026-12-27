@@ -4,7 +4,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { activityLabel } from "./activities";
 import { BUDGET_FOODS, cheapestFor, type Need } from "./budget-foods";
 import { DIET_PROMPT, dietOf } from "./diet";
-import { adaptiveTarget, loggingStreak, nutrientGaps, type DayTotals } from "./insights";
+import { adaptiveTarget, dayFromSummary, loggingStreak, nutrientGaps, type DayTotals } from "./insights";
 import { COACH_MODELS, getAI, isRetryable, thinkingFor } from "./gemini";
 import type { Profile } from "./types";
 
@@ -232,15 +232,7 @@ async function runTool(call: FunctionCall, db: SupabaseClient, tz: string): Prom
       ]);
       if (error) return { error: error.message };
       if (!p) return { error: "No profile yet" };
-      const days: DayTotals[] = ((rows ?? []) as Record<string, unknown>[]).map((r) => ({
-        day: String(r.bucket).slice(0, 10),
-        calories: Number(r.calories),
-        protein_g: Number(r.protein_g),
-        fiber_g: Number(r.fiber_g),
-        sodium_mg: Number(r.sodium_mg),
-        logged: Number(r.meals) > 0,
-        weight_kg: r.avg_weight_kg === null ? null : Number(r.avg_weight_kg),
-      }));
+      const days: DayTotals[] = ((rows ?? []) as Record<string, unknown>[]).map(dayFromSummary);
       const adaptive = p.sex ? adaptiveTarget({ days, goal: p.goal, sex: p.sex, calorieGoal: p.calorie_goal, weeklyRateKg: p.weekly_rate_kg ?? null }) : null;
       return {
         streak: loggingStreak(days, today),

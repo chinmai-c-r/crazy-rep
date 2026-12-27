@@ -67,3 +67,17 @@ export function cheapestFor(need: Need, diet: Diet, opts: { maxKcal?: number; ma
 
 /** "Moong dal (1 katori (150 g), about ₹8): 8 g protein, 120 kcal" */
 export const describeFood = (f: BudgetFood) => `${f.name} (${f.serving}, about ₹${f.rupees}): ${f.protein_g} g protein, ${f.fiber_g} g fiber, ${f.kcal} kcal`;
+
+export type Fix = { food: BudgetFood; servings: number; rupees: number; gives: number; short: boolean };
+
+/**
+ * The cheapest way to cover a daily shortfall of `deficit` grams with one food: how many servings, what that costs and what it gives.
+ * Capped at 3 servings so it stays realistic; `short` is true when even that doesn't cover it.
+ */
+export function cheapestFix(need: Need, deficit: number, diet: Diet): Fix | null {
+  const key = need === "protein" ? "protein_g" : "fiber_g";
+  const best = cheapestFor(need, diet, { limit: 1 })[0];
+  if (!best || deficit <= 0) return null;
+  const servings = Math.min(3, Math.max(1, Math.ceil(deficit / best[key])));
+  return { food: best, servings, rupees: best.rupees * servings, gives: Math.round(best[key] * servings * 10) / 10, short: best[key] * servings < deficit };
+}

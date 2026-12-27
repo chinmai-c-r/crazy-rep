@@ -177,3 +177,44 @@ export function adaptiveTarget(input: { days: DayTotals[]; goal: Goal; sex: Sex;
   if (Math.abs(step) < MIN_CHANGE) return null;
   return { tdee, calories: Math.round((input.calorieGoal + step) / 10) * 10, change: step, slopeKgPerWeek: Math.round(slope * 7 * 100) / 100, daysLogged: logged.length };
 }
+
+/** The last 7 days ending today, oldest first, with whether each had a meal. For the week dots. */
+export function weekDots(days: Pick<DayTotals, "day" | "logged">[], today: string) {
+  const set = new Set(days.filter((d) => d.logged).map((d) => d.day));
+  const end = dayNumber(today);
+  return Array.from({ length: 7 }, (_, i) => {
+    const day = isoOf(end - 6 + i);
+    return { day, logged: set.has(day), weekday: new Date(`${day}T00:00:00Z`).toLocaleDateString("en-IN", { weekday: "narrow", timeZone: "UTC" }), isToday: day === today };
+  });
+}
+
+export type Pattern = { weekdayAvg: number; weekendAvg: number; diffPct: number };
+
+/**
+ * Whether weekends are eaten very differently from weekdays (Saturday and Sunday against Monday to Friday), over the days given.
+ * Needs 2 weekend days and 5 weekdays logged, and a gap of at least 15%, or it says nothing.
+ */
+export function weekendPattern(days: DayTotals[]): Pattern | null {
+  const logged = days.filter((d) => d.logged && d.calories > 0);
+  const isWeekend = (day: string) => [0, 6].includes(new Date(`${day}T00:00:00Z`).getUTCDay());
+  const we = logged.filter((d) => isWeekend(d.day));
+  const wd = logged.filter((d) => !isWeekend(d.day));
+  if (we.length < 2 || wd.length < 5) return null;
+  const avg = (xs: DayTotals[]) => xs.reduce((s, d) => s + d.calories, 0) / xs.length;
+  const diffPct = Math.round(((avg(we) - avg(wd)) / avg(wd)) * 100);
+  return Math.abs(diffPct) >= 15 ? { weekdayAvg: Math.round(avg(wd)), weekendAvg: Math.round(avg(we)), diffPct } : null;
+}
+
+/** The days that are finished: everything except today, which is still being logged and would pull averages down. */
+export const finishedDays = (days: DayTotals[], today: string) => days.filter((d) => d.day !== today);
+
+/** A `history_summary` row (numbers may arrive as strings) as a day of totals. */
+export const dayFromSummary = (r: Record<string, unknown>): DayTotals => ({
+  day: String(r.bucket).slice(0, 10),
+  calories: Number(r.calories),
+  protein_g: Number(r.protein_g),
+  fiber_g: Number(r.fiber_g),
+  sodium_mg: Number(r.sodium_mg),
+  logged: Number(r.meals) > 0,
+  weight_kg: r.avg_weight_kg === null || r.avg_weight_kg === undefined ? null : Number(r.avg_weight_kg),
+});
