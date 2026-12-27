@@ -9,6 +9,7 @@
  *   npm run cache:enrich -- --models gemini-3.1-flash-lite,gemini-2.5-flash-lite
  *   npm run cache:enrich -- --dry-run
  *   npm run food:enrich                                    # diet + price for the food ideas (see below)
+ *   npm run food:enrich:autodesk                           # the same, on the Autodesk AI gateway (Claude Haiku) instead of Gemini
  *
  * Embeddings use lib/embeddings.ts: the app embeds user searches with the same model at runtime,
  * and vectors from different models can't be compared.
@@ -24,6 +25,7 @@
  *
  * Inputs: data/indian-foods.json, data/dish-catalog.json, data/dish-catalog.generated.json
  * Needs .env.local: NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SECRET_KEY, GEMINI_API_KEY
+ * With --provider autodesk (diet and price steps only): APS_CLIENT_ID, APS_CLIENT_SECRET, APS_AI_ENDPOINT instead of GEMINI_API_KEY
  */
 import { createClient } from "@supabase/supabase-js";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -51,12 +53,15 @@ const opt = (name: string, fallback: string) => {
   return i >= 0 && args[i + 1] && !args[i + 1].startsWith("--") ? args[i + 1] : fallback;
 };
 
+/** Which AI answers the diet and price questions: Gemini (free tier, slow) or the Autodesk AI gateway (Claude Haiku). */
+const PROVIDER = opt("provider", "gemini");
+if (PROVIDER !== "gemini" && PROVIDER !== "autodesk") throw new Error(`Unknown --provider ${PROVIDER} (use gemini or autodesk)`);
 const STEPS = opt("steps", "seed,nutrition,embed").split(",").map((s) => s.trim());
 const LIMIT = Number(opt("limit", "100000"));
 const BATCH = Math.min(60, Math.max(5, Number(opt("batch", "40"))));
 /** Batches in flight at once; calls are still paced by --rpm. */
-const CONCURRENCY = Math.min(8, Math.max(1, Number(opt("concurrency", "2"))));
-const RPM = Math.max(1, Number(opt("rpm", "10")));
+const CONCURRENCY = Math.min(16, Math.max(1, Number(opt("concurrency", PROVIDER === "autodesk" ? "8" : "2"))));
+const RPM = Math.max(1, Number(opt("rpm", PROVIDER === "autodesk" ? "3000" : "10")));
 const TARGET = Number(opt("target", "10000"));
 const FORCE = flag("force");
 const DRY = flag("dry-run");
@@ -75,7 +80,9 @@ const ROOT = process.cwd();
 const DATA = (f: string) => join(ROOT, "data", f);
 const GENERATED_FILE = DATA("dish-catalog.generated.json");
 
-for (const key of ["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SECRET_KEY", "GEMINI_API_KEY"]) {
+if (PROVIDER === "autodesk" && STEPS.some((st) => !["diet", "price"].includes(st))) throw new Error("--provider autodesk only supports --steps diet,price (the other steps use Gemini embeddings and nutrition)");
+const REQUIRED = ["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SECRET_KEY", ...(PROVIDER === "autodesk" ? ["APS_CLIENT_ID", "APS_CLIENT_SECRET", "APS_AI_ENDPOINT"] : ["GEMINI_API_KEY"])];
+for (const key of REQUIRED) {
   if (!process.env[key]) throw new Error(`Missing ${key} (set it in .env.local)`);
 }
 const db = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SECRET_KEY!, {
@@ -121,8 +128,77 @@ function quotaInfo(err: unknown) {
 /** Models whose daily quota is used up (or that aren't available) for the rest of this run. */
 const exhausted = new Set<string>();
 
+// ─── Autodesk AI gateway (Claude on Bedrock behind an APS token) ───
+
+let apsToken: { value: string; expiresAt: number } | null = null;
+
+/** A client-credentials token, reused until a minute before it expires. */
+async function apsAccessToken() {
+  if (apsToken && apsToken.expiresAt > Date.now() + 60_000) return apsToken.value;
+  const basic = Buffer.from(`${process.env.APS_CLIENT_ID}:${process.env.APS_CLIENT_SECRET}`).toString("base64");
+  const res = await fetch(process.env.APS_AUTH_URL || "https://developer-dev.api.autodesk.com/authentication/v2/token", {
+    method: "POST",
+    headers: { Authorization: `Basic ${basic}`, "Content-Type": "application/x-www-form-urlencoded" },
+    body: "grant_type=client_credentials&scope=data:read",
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`Autodesk token request failed (${res.status}): ${(await res.text()).slice(0, 200)}`);
+  const json = (await res.json()) as { access_token?: string; expires_in?: number };
+  if (!json.access_token) throw new Error("Autodesk token response had no access_token");
+  apsToken = { value: json.access_token, expiresAt: Date.now() + (json.expires_in ?? 3600) * 1000 };
+  return apsToken.value;
+}
+
+/** One JSON generation call on Claude via the Autodesk gateway. The model isn't forced into a schema, so ask for JSON only and parse it. */
+async function generateJsonAutodesk<T>(prompt: string, schema: object): Promise<T> {
+  let lastError = "";
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await throttle();
+    try {
+      const res = await fetch(process.env.APS_AI_ENDPOINT!, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${await apsAccessToken()}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          anthropic_version: "bedrock-2023-05-31",
+          max_tokens: 4096,
+          temperature: 0.2,
+          system: "You answer with a single valid JSON value and nothing else: no markdown fences, no commentary.",
+          messages: [{ role: "user", content: [{ type: "text", text: `${prompt}\n\nReturn only JSON that matches this JSON schema:\n${JSON.stringify(schema)}` }] }],
+        }),
+        signal: AbortSignal.timeout(90_000),
+      });
+      if (res.status === 401 || res.status === 403) {
+        apsToken = null; // expired or revoked: get a new one and try again
+        lastError = `auth ${res.status}`;
+        if (attempt >= 1) throw new Error(`Autodesk AI refused the request (${res.status}): ${(await res.text()).slice(0, 200)}`);
+        continue;
+      }
+      if (res.status === 429 || res.status >= 500) {
+        lastError = `status ${res.status}`;
+        log(`  Autodesk AI busy (${res.status}); waiting ${(attempt + 1) * 5}s`);
+        await sleep((attempt + 1) * 5_000);
+        continue;
+      }
+      if (!res.ok) throw new Error(`Autodesk AI error ${res.status}: ${(await res.text()).slice(0, 300)}`);
+      const body = (await res.json()) as { content?: { type: string; text?: string }[] };
+      const text = (body.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("").trim();
+      const json = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+      return JSON.parse(json) as T;
+    } catch (err) {
+      if (err instanceof SyntaxError || (err as Error).name === "TimeoutError" || (err as Error).name === "AbortError" || (err as Error).message === "fetch failed") {
+        lastError = (err as Error).message.slice(0, 120);
+        log(`  Autodesk AI reply unusable (${lastError}); retrying`);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Autodesk AI unavailable after retries (${lastError})`);
+}
+
 /** One JSON generation call on Gemini with model fallback and quota handling. */
 async function generateJson<T>(prompt: string, schema: object): Promise<T> {
+  if (PROVIDER === "autodesk") return generateJsonAutodesk<T>(prompt, schema);
   for (let attempt = 0; attempt < 8; attempt++) {
     let waitMs = 30_000 * (attempt + 1);
     const available = SCRIPT_MODELS.filter((m) => !exhausted.has(m));
@@ -452,6 +528,24 @@ async function nutrition(catalog: Dish[], existing: Set<string>) {
 
 // ─── Steps: diet and price (for the food ideas) ─────────────
 
+/** Runs `fn` over `items` with at most `size` in flight; stops taking new work after the first failure and rethrows it. */
+async function inPool<T>(items: T[], size: number, fn: (item: T, index: number) => Promise<void>) {
+  let next = 0;
+  let failure: unknown = null;
+  const worker = async () => {
+    while (!failure && next < items.length) {
+      const index = next++;
+      try {
+        await fn(items[index], index);
+      } catch (err) {
+        failure ??= err;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
+  if (failure) throw failure;
+}
+
 /** Rows the food ideas can use: real dish data, plus popular dishes people typed in. */
 const IDEA_SOURCES = ["indb", "ai-catalog", "ai"];
 const DIETS = ["vegan", "vegetarian", "eggetarian", "non_vegetarian"] as const;
@@ -505,11 +599,11 @@ async function diet() {
     if (!rows.length) break;
     const batches: IdeaRow[][] = [];
     for (let i = 0; i < rows.length; i += BATCH) batches.push(rows.slice(i, i + BATCH));
-    log(`diet: ${rows.length} dishes to classify in ${batches.length} batches of ${BATCH} · ${RPM} calls/min`);
+    log(`diet: ${rows.length} dishes to classify in ${batches.length} batches of ${BATCH} · ${CONCURRENCY} at a time · up to ${RPM} calls/min`);
     if (DRY) return;
 
     let progress = 0;
-    for (const [n, batch] of batches.entries()) {
+    await inPool(batches, CONCURRENCY, async (batch, n) => {
       let results: { i: number; d: DietLabel }[];
       try {
         results = await generateJson(dietPrompt(batch), DIET_SCHEMA);
@@ -517,7 +611,7 @@ async function diet() {
         if (err instanceof QuotaExhausted) throw err;
         log(`  batch ${n + 1}/${batches.length}: skipped (${(err as Error).message.slice(0, 120)})`);
         batch.forEach((r) => skipped.add(r.cache_key));
-        continue;
+        return;
       }
       const byLabel = new Map<DietLabel, string[]>();
       batch.forEach((r, j) => {
@@ -535,7 +629,7 @@ async function diet() {
         progress += keys.length;
       }
       log(`  batch ${n + 1}/${batches.length}: classified ${batch.length} · total ${total} · ${changed} made stricter by the name check`);
-    }
+    });
     if (!progress) break; // nothing new was saved this pass; don't loop on rows that keep failing
   }
   log(`diet: done (${total} rows)`);
@@ -573,14 +667,14 @@ async function price() {
   if (DRY) return;
 
   let total = 0;
-  for (const [n, batch] of batches.entries()) {
+  await inPool(batches, CONCURRENCY, async (batch, n) => {
     let results: { i: number; r: number }[];
     try {
       results = await generateJson(pricePrompt(batch), PRICE_SCHEMA);
     } catch (err) {
       if (err instanceof QuotaExhausted) throw err;
       log(`  batch ${n + 1}/${batches.length}: skipped (${(err as Error).message.slice(0, 120)})`);
-      continue;
+      return;
     }
     for (const [j, r] of batch.entries()) {
       const rupees = Math.round(Number(results.find((x) => Number(x.i) === j + 1)?.r));
@@ -590,7 +684,7 @@ async function price() {
       total++;
     }
     log(`  batch ${n + 1}/${batches.length}: total ${total}`);
-  }
+  });
   log(`price: done (${total} rows)`);
 }
 
@@ -643,7 +737,7 @@ async function embed() {
 // ─── Main ───────────────────────────────────────────────────
 
 async function main() {
-  log(`steps: ${STEPS.join(", ")}${DRY ? " · dry run" : ""}${FORCE ? " · force" : ""} · models: ${SCRIPT_MODELS.join(", ")}`);
+  log(`steps: ${STEPS.join(", ")}${DRY ? " · dry run" : ""}${FORCE ? " · force" : ""} · ${PROVIDER === "autodesk" ? "provider: Autodesk AI gateway" : `models: ${SCRIPT_MODELS.join(", ")}`}`);
   const existing = await existingKeys();
   log(`analysis_cache has ${existing.size} rows`);
   const catalog = loadCatalog();
