@@ -14,8 +14,7 @@
     "db:status": "supabase migration list",
     "data:build": "python3 -I scripts/build-indian-foods.py && python3 -I scripts/build-dish-catalog.py",
     "cache:enrich": "tsx --conditions react-server scripts/enrich-cache.ts",
-    "food:enrich": "tsx --conditions react-server scripts/enrich-cache.ts --steps diet,price",
-    "food:enrich:autodesk": "tsx --conditions react-server scripts/enrich-cache.ts --steps diet,price --provider autodesk"
+    "food:enrich": "tsx --conditions react-server scripts/enrich-cache.ts --steps diet,price"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",

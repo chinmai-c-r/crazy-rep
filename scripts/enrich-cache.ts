@@ -9,7 +9,6 @@
  *   npm run cache:enrich -- --models gemini-3.1-flash-lite,gemini-2.5-flash-lite
  *   npm run cache:enrich -- --dry-run
  *   npm run food:enrich                                    # diet + price for the food ideas (see below)
- *   npm run food:enrich:autodesk                           # the same, on the Autodesk AI gateway (GPT or Claude) instead of Gemini
  *
  * Embeddings use lib/embeddings.ts: the app embeds user searches with the same model at runtime,
  * and vectors from different models can't be compared.
@@ -25,8 +24,6 @@
  *
  * Inputs: data/indian-foods.json, data/dish-catalog.json, data/dish-catalog.generated.json
  * Needs .env.local: NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SECRET_KEY, GEMINI_API_KEY
- * With --provider autodesk (diet and price steps only): APS_AI_ENDPOINT plus either APS_ACCESS_TOKEN (an hour-long token you already have)
- * or APS_CLIENT_ID and APS_CLIENT_SECRET (the script gets one token and reuses it), instead of GEMINI_API_KEY
  */
 import { createClient } from "@supabase/supabase-js";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -54,15 +51,12 @@ const opt = (name: string, fallback: string) => {
   return i >= 0 && args[i + 1] && !args[i + 1].startsWith("--") ? args[i + 1] : fallback;
 };
 
-/** Which AI answers the diet and price questions: Gemini (free tier, slow) or the Autodesk AI gateway (GPT or Claude, set by APS_AI_ENDPOINT). */
-const PROVIDER = opt("provider", "gemini");
-if (PROVIDER !== "gemini" && PROVIDER !== "autodesk") throw new Error(`Unknown --provider ${PROVIDER} (use gemini or autodesk)`);
 const STEPS = opt("steps", "seed,nutrition,embed").split(",").map((s) => s.trim());
 const LIMIT = Number(opt("limit", "100000"));
 const BATCH = Math.min(60, Math.max(5, Number(opt("batch", "40"))));
 /** Batches in flight at once; calls are still paced by --rpm. */
-const CONCURRENCY = Math.min(16, Math.max(1, Number(opt("concurrency", PROVIDER === "autodesk" ? "8" : "2"))));
-const RPM = Math.max(1, Number(opt("rpm", PROVIDER === "autodesk" ? "3000" : "10")));
+const CONCURRENCY = Math.min(16, Math.max(1, Number(opt("concurrency", "2"))));
+const RPM = Math.max(1, Number(opt("rpm", "10")));
 const TARGET = Number(opt("target", "10000"));
 const FORCE = flag("force");
 const DRY = flag("dry-run");
@@ -81,9 +75,7 @@ const ROOT = process.cwd();
 const DATA = (f: string) => join(ROOT, "data", f);
 const GENERATED_FILE = DATA("dish-catalog.generated.json");
 
-if (PROVIDER === "autodesk" && STEPS.some((st) => !["diet", "price"].includes(st))) throw new Error("--provider autodesk only supports --steps diet,price (the other steps use Gemini embeddings and nutrition)");
-const REQUIRED = ["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SECRET_KEY", ...(PROVIDER === "autodesk" ? process.env.APS_ACCESS_TOKEN ? ["APS_AI_ENDPOINT"] : ["APS_CLIENT_ID", "APS_CLIENT_SECRET", "APS_AI_ENDPOINT"] : ["GEMINI_API_KEY"])];
-for (const key of REQUIRED) {
+for (const key of ["NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_SECRET_KEY", "GEMINI_API_KEY"]) {
   if (!process.env[key]) throw new Error(`Missing ${key} (set it in .env.local)`);
 }
 const db = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SECRET_KEY!, {
@@ -129,107 +121,8 @@ function quotaInfo(err: unknown) {
 /** Models whose daily quota is used up (or that aren't available) for the rest of this run. */
 const exhausted = new Set<string>();
 
-// ─── Autodesk AI gateway (Claude on Bedrock behind an APS token) ───
-
-let apsToken: { value: string; expiresAt: number } | null = null;
-let apsTokenPending: Promise<string> | null = null;
-
-/** Asks for a client-credentials token. The dev gateway sometimes answers 403 or 5xx for a moment, so those are retried. */
-async function fetchApsToken() {
-  const basic = Buffer.from(`${process.env.APS_CLIENT_ID}:${process.env.APS_CLIENT_SECRET}`).toString("base64");
-  let lastError = "";
-  for (let attempt = 0; attempt < 6; attempt++) {
-    try {
-      const res = await fetch(process.env.APS_AUTH_URL || "https://developer-dev.api.autodesk.com/authentication/v2/token", {
-        method: "POST",
-        headers: { Authorization: `Basic ${basic}`, "Content-Type": "application/x-www-form-urlencoded" },
-        body: "grant_type=client_credentials&scope=data:read",
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (res.ok) {
-        const json = (await res.json()) as { access_token?: string; expires_in?: number };
-        if (!json.access_token) throw new Error("Autodesk token response had no access_token");
-        apsToken = { value: json.access_token, expiresAt: Date.now() + (json.expires_in ?? 3600) * 1000 };
-        return apsToken.value;
-      }
-      lastError = `${res.status} ${(await res.text()).replace(/\s+/g, " ").slice(0, 120)}`;
-      if (res.status === 400 || res.status === 401) break; // wrong credentials won't fix themselves
-    } catch (err) {
-      lastError = (err as Error).message.slice(0, 120);
-    }
-    log(`  Autodesk token request failed (${lastError}); retrying in ${(attempt + 1) * 3}s`);
-    await sleep((attempt + 1) * 3_000);
-  }
-  throw new Error(`Autodesk token request failed: ${lastError}`);
-}
-
-/** A token reused until a minute before it expires. Parallel callers share one request instead of each asking. */
-async function apsAccessToken() {
-  // A token passed in (valid for about an hour) is used as it is, so a run needs no credentials or token requests at all
-  if (process.env.APS_ACCESS_TOKEN) return process.env.APS_ACCESS_TOKEN;
-  if (apsToken && apsToken.expiresAt > Date.now() + 60_000) return apsToken.value;
-  apsTokenPending ??= fetchApsToken().finally(() => (apsTokenPending = null));
-  return apsTokenPending;
-}
-
-/**
- * One JSON generation call on the Autodesk gateway. The endpoint decides the format: a `/chat/completions` address is the
- * OpenAI style (GPT), anything else is the Anthropic `invoke` style (Claude on Bedrock). Neither is forced into a schema,
- * so ask for JSON only and parse the reply.
- */
-async function generateJsonAutodesk<T>(prompt: string, schema: object): Promise<T> {
-  const endpoint = process.env.APS_AI_ENDPOINT!;
-  const openAiStyle = /\/chat\/completions\/?$/.test(endpoint);
-  const system = "You answer with a single valid JSON value and nothing else: no markdown fences, no commentary.";
-  const user = `${prompt}\n\nReturn only JSON that matches this JSON schema:\n${JSON.stringify(schema)}`;
-  const body = openAiStyle
-    ? { model: process.env.APS_AI_MODEL || "gpt-6-luna", messages: [{ role: "system", content: system }, { role: "user", content: user }] }
-    : { anthropic_version: "bedrock-2023-05-31", max_tokens: 4096, temperature: 0.2, system, messages: [{ role: "user", content: [{ type: "text", text: user }] }] };
-  let lastError = "";
-  for (let attempt = 0; attempt < 6; attempt++) {
-    await throttle();
-    try {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${await apsAccessToken()}`, "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(90_000),
-      });
-      if ((res.status === 401 || res.status === 403) && process.env.APS_ACCESS_TOKEN) {
-        throw new Error(`Autodesk AI refused APS_ACCESS_TOKEN (${res.status}); it has probably expired (they last about an hour). Get a new one and run again.`);
-      }
-      if (res.status === 401 || res.status === 403) {
-        apsToken = null; // expired or revoked: get a new one and try again
-        lastError = `auth ${res.status}`;
-        if (attempt >= 1) throw new Error(`Autodesk AI refused the request (${res.status}): ${(await res.text()).slice(0, 200)}`);
-        continue;
-      }
-      if (res.status === 429 || res.status >= 500) {
-        lastError = `status ${res.status}`;
-        log(`  Autodesk AI busy (${res.status}); waiting ${(attempt + 1) * 5}s`);
-        await sleep((attempt + 1) * 5_000);
-        continue;
-      }
-      if (!res.ok) throw new Error(`Autodesk AI error ${res.status}: ${(await res.text()).slice(0, 300)}`);
-      const reply = (await res.json()) as { choices?: { message?: { content?: string } }[]; content?: { type: string; text?: string }[] };
-      const text = (openAiStyle ? (reply.choices?.[0]?.message?.content ?? "") : (reply.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("")).trim();
-      const json = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-      return JSON.parse(json) as T;
-    } catch (err) {
-      if (err instanceof SyntaxError || (err as Error).name === "TimeoutError" || (err as Error).name === "AbortError" || (err as Error).message === "fetch failed") {
-        lastError = (err as Error).message.slice(0, 120);
-        log(`  Autodesk AI reply unusable (${lastError}); retrying`);
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw new Error(`Autodesk AI unavailable after retries (${lastError})`);
-}
-
 /** One JSON generation call on Gemini with model fallback and quota handling. */
 async function generateJson<T>(prompt: string, schema: object): Promise<T> {
-  if (PROVIDER === "autodesk") return generateJsonAutodesk<T>(prompt, schema);
   for (let attempt = 0; attempt < 8; attempt++) {
     let waitMs = 30_000 * (attempt + 1);
     const available = SCRIPT_MODELS.filter((m) => !exhausted.has(m));
@@ -768,7 +661,7 @@ async function embed() {
 // ─── Main ───────────────────────────────────────────────────
 
 async function main() {
-  log(`steps: ${STEPS.join(", ")}${DRY ? " · dry run" : ""}${FORCE ? " · force" : ""} · ${PROVIDER === "autodesk" ? "provider: Autodesk AI gateway" : `models: ${SCRIPT_MODELS.join(", ")}`}`);
+  log(`steps: ${STEPS.join(", ")}${DRY ? " · dry run" : ""}${FORCE ? " · force" : ""} · models: ${SCRIPT_MODELS.join(", ")}`);
   const existing = await existingKeys();
   log(`analysis_cache has ${existing.size} rows`);
   const catalog = loadCatalog();
