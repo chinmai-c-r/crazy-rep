@@ -11,6 +11,10 @@ export type ReminderSettings = {
   lunch_at: string | null;
   dinner_at: string | null;
   last_sent: Partial<Record<ReminderMeal, string>>;
+  /** Sunday recap on or off. Missing before the weekly-recap migration ran, which counts as on. */
+  weekly_recap?: boolean;
+  /** Local date the last recap went out. Server-owned. */
+  last_recap?: string | null;
 };
 
 export const DEFAULT_REMINDER_TIMES: Record<ReminderMeal, string> = { breakfast: "08:30", lunch: "13:30", dinner: "20:00" };
@@ -80,3 +84,20 @@ const COPY: Record<ReminderMeal, { title: string; body: string }> = {
 };
 
 export const messageFor = (meal: ReminderMeal): ReminderMessage => ({ ...COPY[meal], url: `/scan?type=${meal}`, tag: `meal-${meal}` });
+
+/** The Sunday recap goes out at this local time, and (like a meal reminder) for GRACE_MINUTES after it. */
+export const RECAP_AT = "19:00";
+
+/** Day of the week (0 = Sunday) at `at` in a timezone. */
+export function localWeekday(at: Date | number | string, timeZone: string) {
+  const { date } = localTime(at, timeZone);
+  return new Date(`${date}T00:00:00Z`).getUTCDay();
+}
+
+/** True on Sunday evening, local time, when the recap is on and this week's hasn't gone out. */
+export function recapDue(s: ReminderSettings, now: Date) {
+  if (!s.enabled || s.weekly_recap === false) return false;
+  const { date, minutes } = localTime(now, s.timezone);
+  const start = minutesOf(RECAP_AT);
+  return localWeekday(now, s.timezone) === 0 && minutes >= start && minutes < start + GRACE_MINUTES && s.last_recap !== date;
+}

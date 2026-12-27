@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 import type { WeightPlan } from "@/lib/weight-plan";
 import WeightPlanSummary from "../_components/WeightPlanSummary";
 import { SectionTitle } from "../_components/Page";
+import AdaptiveTargetCard from "./AdaptiveTargetCard";
 import NumberField, { type ProfileControl } from "./NumberField";
 
 type Recommended = { bmr: number; tdee: number; calorie_goal: number } | null;
@@ -22,6 +23,7 @@ export default function TargetsSection({
   weightPlan,
   target,
   onSafer,
+  onAdaptive,
 }: {
   control: ProfileControl;
   calc: Recommended;
@@ -29,6 +31,7 @@ export default function TargetsSection({
   weightPlan: WeightPlan | null;
   target: number | null;
   onSafer: (rate: number) => void;
+  onAdaptive: (calories: number) => void;
 }) {
   const [kcal, protein, carbs, fat] = useWatch({ control, name: ["calorie_goal", "protein_goal_g", "carbs_goal_g", "fat_goal_g"] });
   const goal = Number(kcal) || 0;
@@ -58,6 +61,8 @@ export default function TargetsSection({
       ) : (
         <p className="rounded-2xl border border-dashed px-4 py-3 text-sm text-muted-foreground">Fill in sex, age, height and weight on the Body tab to get suggested targets.</p>
       )}
+
+      <AdaptiveTargetCard onApply={onAdaptive} />
 
       {/* Re-checked against the calories typed here, so an over-aggressive number is flagged as soon as it's entered */}
       {weightPlan && target && <WeightPlanSummary plan={weightPlan} target={target} onSafer={onSafer} />}

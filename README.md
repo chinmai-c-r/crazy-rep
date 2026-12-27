@@ -24,6 +24,10 @@ Snap a photo of your meal and get calories, protein, carbs, fat, fiber, sugar, s
 - **Add missed items**: on the results screen (and when editing a logged meal), type an item the way you'd say it ("2 rotis", "1 cup rice", "paneer 100g"). It's looked up like the meal name: saved results, vector search, USDA, then AI.
 - **Meal reminders**: push notifications at breakfast, lunch and dinner (times are set per user in Profile, in their own timezone). Skipped when that meal is already logged. Sent by `pg_cron` calling the app once an hour. Needs one-time setup, see below.
 - **Offline reading**: the app opens without a connection and shows the last data it fetched (today, the last 7 days of history, saved coach chats, the profile). Logging, editing and the coach are paused until the connection returns. Themes still work offline.
+- **Insights on Today**: a logging streak, and the nutrients you've missed or overshot over the last 7 days (protein, fiber, sodium) with cheap Indian food picks and rough ₹ prices (`lib/budget-foods.ts`, filtered by your diet).
+- **Adaptive calorie target** (Profile → Targets): after 14 logged days and a few weigh-ins over two weeks, it works out what you really burn from your intake and weight trend and suggests a new calorie goal (one step of at most 300 kcal, never under the safe minimum). You choose whether to use it.
+- **Sunday recap**: a push at 7 pm local time on Sundays with days logged, average calories, protein goal days and weight change. Uses the same hourly job as meal reminders; needs migration `20261110000000_weekly_recap.sql`. Switch it off in Profile → Prefs.
+- **Coach, Indian and on a budget**: the coach defaults to Indian home food and ₹ prices, builds meals and 7-day plans from `suggest_budget_foods`, and reads your streak, gaps and adaptive goal with `get_insights`.
 - **Landing page** (`/`): what the app does today, plus a **Request access** form. Requests are saved to `access_requests` (one per email, server-only); approve someone by adding their email to the `sign-in-users` flag.
 
 ## Project layout

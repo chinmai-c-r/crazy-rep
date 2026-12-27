@@ -15,6 +15,7 @@ import { dayRange, sumNutrients } from "@/lib/nutrition";
 import { MEAL_TYPES, type ActivityLog, type WaterLog } from "@/lib/types";
 import { OfflineNote } from "../_components/OfflineBanner";
 import { ActivityCard, WaterCard, WeightCard } from "../_components/BodyCards";
+import InsightsCard from "../_components/InsightsCard";
 import { ActivitySheet, WeightSheet } from "../_components/LogSheets";
 import MacroRings from "../_components/MacroRings";
 import { EmptyMeal, MealRow, MealSectionHeader } from "../_components/MealParts";
@@ -164,6 +165,8 @@ export default function DashboardView() {
           );
         })}
       </section>
+
+      {isToday && online && <InsightsCard />}
 
       {/* With Google Health the day's activity and sleep come from it (read-only); without it, activity is logged here */}
       <section className="grid gap-4 lg:grid-cols-3">

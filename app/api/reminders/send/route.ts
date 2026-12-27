@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { pushConfigured, sendPush } from "@/lib/push-server";
+import { sendDueRecaps } from "@/lib/recap-run";
 import { sendDueReminders } from "@/lib/reminders-run";
 import { createAdmin } from "@/lib/supabase/server";
 
@@ -22,7 +23,12 @@ export async function POST(request: NextRequest) {
   if (!pushConfigured()) return NextResponse.json({ error: "Push isn't configured" }, { status: 503 });
 
   try {
-    return NextResponse.json(await sendDueReminders(createAdmin(), new Date(), sendPush));
+    const admin = createAdmin();
+    const now = new Date();
+    const reminders = await sendDueReminders(admin, now, sendPush);
+    // A failed recap mustn't hide that the meal reminders went out
+    const recaps = await sendDueRecaps(admin, now, sendPush).catch((e) => ({ error: (e as Error).message }));
+    return NextResponse.json({ ...reminders, recaps });
   } catch (e) {
     return NextResponse.json({ error: (e as Error).message }, { status: 500 });
   }

@@ -2,7 +2,9 @@ import "server-only";
 import type { Content, FunctionCall, Tool } from "@google/genai";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { activityLabel } from "./activities";
+import { BUDGET_FOODS, cheapestFor, type Need } from "./budget-foods";
 import { DIET_PROMPT, dietOf } from "./diet";
+import { adaptiveTarget, loggingStreak, nutrientGaps, type DayTotals } from "./insights";
 import { COACH_MODELS, getAI, isRetryable, thinkingFor } from "./gemini";
 import type { Profile } from "./types";
 
@@ -122,6 +124,26 @@ const TOOLS: Tool[] = [
         parametersJsonSchema: { type: "object", properties: dateRange, required: ["start_date", "end_date"] },
       },
       {
+        name: "get_insights",
+        description:
+          "The user's logging streak, the nutrients they have been missing or overshooting over the last 7 days (protein, fiber, sodium), and, when there is enough data, a calorie goal re-worked from their real intake and weight trend. Call this for questions about habits, what to improve, or whether their goal is right.",
+        parametersJsonSchema: { type: "object", properties: {} },
+      },
+      {
+        name: "suggest_budget_foods",
+        description:
+          "Cheap, everyday Indian foods that fit the user's diet, ranked by how much protein or fiber they give per rupee, with rough prices in rupees (they vary by city and season). Use this for any 'what should I eat', 'high protein', 'meal plan' or 'on a budget' request, and build meals from these foods.",
+        parametersJsonSchema: {
+          type: "object",
+          properties: {
+            need: { type: "string", enum: ["protein", "fiber"], description: "Which nutrient to maximise per rupee" },
+            max_kcal: { type: "integer", description: "Only foods up to this many kcal per serving (use the calories the user has left)" },
+            max_rupees: { type: "integer", description: "Only foods up to this price per serving" },
+          },
+          required: ["need"],
+        },
+      },
+      {
         name: "list_weights",
         description: "Weigh-ins in a date range: date, weight in kg, body fat %.",
         parametersJsonSchema: { type: "object", properties: dateRange, required: ["start_date", "end_date"] },
@@ -134,7 +156,7 @@ type Args = Record<string, unknown>;
 
 async function runTool(call: FunctionCall, db: SupabaseClient, tz: string): Promise<Record<string, unknown>> {
   const args = (call.args ?? {}) as Args;
-  const needsRange = call.name !== "get_profile";
+  const needsRange = !["get_profile", "get_insights", "suggest_budget_foods"].includes(call.name ?? "");
   if (needsRange && (!isDate(args.start_date) || !isDate(args.end_date) || args.end_date < args.start_date)) {
     return { error: "start_date and end_date must be valid YYYY-MM-DD dates with start <= end" };
   }
@@ -200,6 +222,39 @@ async function runTool(call: FunctionCall, db: SupabaseClient, tz: string): Prom
         .limit(200);
       return error ? { error: error.message } : { sleep: data, note: data?.length ? undefined : "No sleep data. Google Health may not be connected." };
     }
+    case "get_insights": {
+      const today = localDate(new Date(), tz);
+      const first = new Date(`${today}T00:00:00Z`);
+      first.setUTCDate(first.getUTCDate() - 27);
+      const [{ data: rows, error }, { data: p }] = await Promise.all([
+        db.rpc("history_summary", { p_start: first.toISOString().slice(0, 10), p_end: today, p_bucket: "day", p_tz: tz }),
+        db.from("profiles").select("*").maybeSingle(),
+      ]);
+      if (error) return { error: error.message };
+      if (!p) return { error: "No profile yet" };
+      const days: DayTotals[] = ((rows ?? []) as Record<string, unknown>[]).map((r) => ({
+        day: String(r.bucket).slice(0, 10),
+        calories: Number(r.calories),
+        protein_g: Number(r.protein_g),
+        fiber_g: Number(r.fiber_g),
+        sodium_mg: Number(r.sodium_mg),
+        logged: Number(r.meals) > 0,
+        weight_kg: r.avg_weight_kg === null ? null : Number(r.avg_weight_kg),
+      }));
+      const adaptive = p.sex ? adaptiveTarget({ days, goal: p.goal, sex: p.sex, calorieGoal: p.calorie_goal, weeklyRateKg: p.weekly_rate_kg ?? null }) : null;
+      return {
+        streak: loggingStreak(days, today),
+        last_7_days_gaps: nutrientGaps(days.slice(-7), p),
+        adaptive_calorie_goal: adaptive ?? "Not enough data yet (needs 14 logged days and a few weigh-ins over two weeks), or the goal is already close.",
+      };
+    }
+    case "suggest_budget_foods": {
+      const need: Need = args.need === "fiber" ? "fiber" : "protein";
+      const { data: p } = await db.from("profiles").select("*").maybeSingle();
+      const max_kcal = Number(args.max_kcal) > 0 ? Number(args.max_kcal) : undefined;
+      const max_rupees = Number(args.max_rupees) > 0 ? Number(args.max_rupees) : undefined;
+      return { diet: dietOf(p), note: "Prices are rough, in rupees per serving, and vary by city and season.", foods: cheapestFor(need, dietOf(p), { maxKcal: max_kcal, maxRupees: max_rupees, limit: 8 }), all_foods_in_list: BUDGET_FOODS.length };
+    }
     case "list_weights": {
       const { data, error } = await db
         .from("weight_logs")
@@ -231,6 +286,10 @@ Diet: ${DIET_PROMPT[dietOf(profile)]}
 How to answer:
 - For any question about the user's own meals, calories, macros, activity, steps, sleep, water or weight, call the tools first (steps and sleep come from Google Health when connected). Never invent or guess numbers; if there is no data, say so and suggest logging.
 - Use YYYY-MM-DD dates in the user's timezone. "This week" starts on Monday. Prefer get_summary for trends and comparisons; use list_* tools for specific items.
+- The user is in India, so default to Indian foods and home-style cooking (dal, roti, sabzi, idli, curd, sprouts, eggs, paneer, chana, soya) and give prices in rupees (₹). Keep suggestions affordable: lean on cheap staples, say roughly what a serving costs, and only mention pricier items (paneer, chicken, nuts) as an option, not the default. Prices are estimates, so say "about ₹X". Use suggest_budget_foods to pick foods rather than guessing.
+- For "what should I eat", use get_summary for today to find the calories and protein left, then build a meal from suggest_budget_foods that fits them and their diet.
+- For a weekly meal plan, ask nothing first: call get_profile, then give a 7-day plan as a compact table (breakfast, lunch, dinner, snack) that hits their calorie and protein goals, with a rough daily cost and a short shopping list. Repeat meals across days to keep it cheap and simple.
+- For habit or "how can I improve" questions, call get_insights. You may end an answer with one short, specific tip if their data shows a clear gap (never more than one).
 - Keep answers short (about 150 words) unless the user asks for detail. Use markdown: short bullets, bold key numbers, and a small table for comparisons.
 - Give practical, evidence-based suggestions tied to the user's goals. When it helps, connect the dots between their sleep, steps, workouts and eating (for example short sleep and cravings, or a very active day and protein or calorie needs).
 - You are not a doctor. For medical conditions, medications, pregnancy, eating disorders or extreme diets, recommend speaking to a qualified professional.

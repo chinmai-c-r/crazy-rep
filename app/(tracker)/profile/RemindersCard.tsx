@@ -97,8 +97,9 @@ function Reminders() {
   const write = useCallback(
     async (next: ReminderSettings) => {
       if (!userId) return;
-      const { last_sent: _kept, ...fields } = next;
-      void _kept; // the server owns last_sent
+      const { last_sent: _kept, last_recap: _recap, ...fields } = next;
+      void _kept; // the server owns last_sent and last_recap
+      void _recap;
       const { error } = await createClient()
         .from("reminder_settings")
         .upsert(
@@ -246,6 +247,13 @@ function Reminders() {
             <p className="text-xs text-muted-foreground">
               Reminders may arrive with a slight delay.
             </p>
+            <div className="flex items-center justify-between gap-3 rounded-2xl border bg-muted/30 px-3 py-2.5">
+              <span className="min-w-0 text-sm">
+                <span className="block font-medium">Sunday recap</span>
+                <span className="text-xs text-muted-foreground">Days logged, average calories, protein and weight change, at 7 pm.</span>
+              </span>
+              <Switch checked={settings.weekly_recap !== false} onChange={(v) => change({ weekly_recap: v }, true)} disabled={!online} label="Sunday recap" />
+            </div>
             <div>
               <Button
                 variant="outline"

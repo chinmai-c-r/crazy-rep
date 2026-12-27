@@ -51,7 +51,7 @@ const IDEAS: { name: string; diet: Diet }[] = [
   { name: "Fish curry", diet: "non_vegetarian" },
 ];
 
-const RANK: Record<Diet, number> = { vegan: 0, vegetarian: 1, eggetarian: 2, non_vegetarian: 3 };
+export const RANK: Record<Diet, number> = { vegan: 0, vegetarian: 1, eggetarian: 2, non_vegetarian: 3 };
 
 /** Dish names for the meal name box that fit a diet, with the dishes most people recognise first. */
 export function ideasFor(diet: Diet): string[] {
@@ -148,3 +148,6 @@ export function itemIdeasFor(diet: Diet): string[] {
   if (diet === "non_vegetarian") ideas.splice(3, 0, "1 bowl chicken curry");
   return ideas;
 }
+
+/** True when a food whose strictest diet is `food` suits someone eating `user` (a vegan food suits everyone). */
+export const dietAllows = (user: Diet, food: Diet) => RANK[food] <= RANK[user];

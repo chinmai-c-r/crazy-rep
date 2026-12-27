@@ -104,7 +104,7 @@ function ProfileForm({ initial }: { initial: Profile }) {
     mode: "onChange",
     defaultValues: { ...fields, display_name: fields.display_name ?? "", water_goal_ml: fields.water_goal_ml ?? 2500, diet: fields.diet ?? DEFAULT_DIET },
   });
-  const { control, setValue } = form;
+  const { control, setValue, getValues } = form;
   const autosave = useAutosaveProfile(form, initial);
   const { errors } = useFormState({ control });
 
@@ -171,6 +171,17 @@ function ProfileForm({ initial }: { initial: Profile }) {
       setValue(k, calc[k], { shouldDirty: true, shouldValidate: true });
     }
     toast.success("Suggested targets applied");
+  }
+
+  /** Sets the calorie goal from the adaptive suggestion and rebalances carbs and fat around the current protein */
+  function applyCalories(kcal: number) {
+    const protein = Number(getValues("protein_goal_g")) || 0;
+    const fat = Math.round((kcal * 0.25) / 9);
+    const carbs = Math.max(0, Math.round((kcal - protein * 4 - fat * 9) / 4));
+    setValue("calorie_goal", kcal, { shouldDirty: true, shouldValidate: true });
+    setValue("carbs_goal_g", carbs, { shouldDirty: true, shouldValidate: true });
+    setValue("fat_goal_g", fat, { shouldDirty: true, shouldValidate: true });
+    toast.success("Calorie goal updated from your real numbers");
   }
 
   /** Refills calories and macros for a goal and pace, so the plan and the daily targets never disagree */
@@ -322,7 +333,7 @@ function ProfileForm({ initial }: { initial: Profile }) {
           {tab === "targets" && (
             <fieldset disabled={!online} className="grid min-w-0 gap-5 disabled:opacity-70">
               <WeightGoalCard control={control} goal={goal as Goal} rate={rate} heightCm={body.success ? body.data.height_cm : null} onGoal={changeGoal} onPace={changePace} />
-              <TargetsSection control={control} calc={calc} onApply={applyTargets} weightPlan={weightPlan} target={target} onSafer={changePace} />
+              <TargetsSection control={control} calc={calc} onApply={applyTargets} weightPlan={weightPlan} target={target} onSafer={changePace} onAdaptive={applyCalories} />
             </fieldset>
           )}
 

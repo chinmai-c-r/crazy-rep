@@ -37,6 +37,10 @@ const SUGGESTIONS = [
   "How is my weight trending?",
   "Which meals add the most calories?",
   "Suggest a high-protein dinner for my remaining calories",
+  "Make a weekly meal plan under ₹150 a day",
+  "What am I missing in my diet lately?",
+  "Cheap high-protein foods for me",
+  "Is my calorie goal right for me?",
 ];
 
 export default function CoachView() {
