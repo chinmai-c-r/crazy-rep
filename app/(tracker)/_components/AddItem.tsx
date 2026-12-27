@@ -42,7 +42,10 @@ export default function AddItem({ onAdd, onBusyChange, className }: { onAdd: (it
     setBusyAndNotify(true);
     setError(null);
     try {
-      const res = await fetch("/api/analyze/item", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(parsed.data) });
+      // A busy or failed lookup often works on the very next try, so retry once by itself (not for "not a food" or bad input)
+      const send = () => fetch("/api/analyze/item", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(parsed.data) });
+      let res = await send().catch(() => null);
+      if (!res || [429, 500, 502, 503, 504].includes(res.status)) res = await send();
       const json = (await res.json().catch(() => ({}))) as { items?: unknown[]; insights?: unknown[]; error?: string };
       if (!res.ok) throw new Error(json.error || "We couldn't find that item.");
       const items = (json.items ?? []).map((it) => foodItemSchema.parse(it));

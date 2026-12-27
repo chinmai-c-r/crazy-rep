@@ -33,11 +33,12 @@ const TOTAL_BUDGET_MS = 50_000;
 const ATTEMPT_TIMEOUT_MS = 25_000;
 const RETRYABLE = new Set([404, 408, 429, 500, 502, 503, 504]);
 
-/** Errors worth retrying on the next model (overload, rate limit, retired model, timeout, bad JSON). */
+/** Errors worth retrying on the next model (overload, rate limit, retired model, timeout, bad JSON, a reply that breaks the schema). */
 export function isRetryable(err: unknown) {
   const status = (err as { status?: number }).status;
   const name = (err as Error).name;
-  return name === "TimeoutError" || name === "AbortError" || err instanceof SyntaxError || Boolean(status && RETRYABLE.has(status));
+  // A reply that doesn't match the schema is a one-off the next attempt usually gets right, so it's tried again like bad JSON
+  return name === "TimeoutError" || name === "AbortError" || name === "ZodError" || err instanceof SyntaxError || Boolean(status && RETRYABLE.has(status));
 }
 
 /**
