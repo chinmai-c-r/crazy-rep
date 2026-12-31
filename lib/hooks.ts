@@ -5,6 +5,7 @@ import { useCallback } from "react";
 import { localDay } from "./day";
 import type { Dish, Hit } from "./meal-search";
 import type { SleepRow } from "./sleep";
+import type { StepRow } from "./steps";
 import { createClient } from "./supabase/client";
 import type { ChatMessage, ChatThread, Meal, Profile, SummaryRow, WeightLog } from "./types";
 
@@ -36,6 +37,8 @@ export const keys = {
   steps: (day: string) => ["steps", day] as const,
   stepSync: ["steps-sync"] as const,
   sleepRange: (start: string, end: string) => ["sleep", "range", start, end] as const,
+  stepRange: (start: string, end: string) => ["steps", "range", start, end] as const,
+  stepBackfill: (days: number) => ["steps-backfill", days] as const,
 };
 
 /** Call after any change to meals, activity or weight so history totals refetch. */
@@ -417,6 +420,48 @@ export function useSleepRange(start: string, end: string, enabled = true) {
   return { rows: query.data ?? EMPTY_SLEEP, loading: enabled && loadingOf(query) };
 }
 const EMPTY_SLEEP: SleepRow[] = [];
+
+/** Daily step totals between two local dates (YYYY-MM-DD, both included), oldest first. */
+export function useStepRange(start: string, end: string, enabled = true) {
+  const query = useQuery({
+    queryKey: keys.stepRange(start, end),
+    enabled,
+    staleTime: 5 * 60_000,
+    queryFn: async () => {
+      const { data } = await createClient().from("step_days").select("day, steps").gte("day", start).lte("day", end).order("day", { ascending: true });
+      return (data as StepRow[]) ?? [];
+    },
+  });
+  return { rows: query.data ?? EMPTY_STEPS, loading: enabled && loadingOf(query) };
+}
+const EMPTY_STEPS: StepRow[] = [];
+
+/**
+ * The regular sync only reads the last 14 days. When a longer range is opened, read its steps (up to 90 days back, Google's limit
+ * for one request) once, so the trend isn't mostly empty. Steps only: workouts and sleep keep their own sync.
+ */
+export function useStepBackfill(days: number, enabled: boolean) {
+  const qc = useQueryClient();
+  const span = Math.min(90, days);
+  const query = useQuery({
+    queryKey: keys.stepBackfill(span),
+    enabled: enabled && span > 14,
+    staleTime: 6 * 60 * 60_000,
+    retry: false,
+    queryFn: async () => {
+      const now = new Date();
+      const res = await fetch("/api/google-health/steps", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate(), days: span, tzOffsetMin: now.getTimezoneOffset(), parts: ["steps"] }),
+      });
+      if (!res.ok) throw new Error("steps backfill failed");
+      await qc.invalidateQueries({ queryKey: ["steps", "range"] });
+      return Date.now();
+    },
+  });
+  return query.isFetching;
+}
 
 /** True while the Google Health sync is running, so screens that are still empty can show a loader instead of an empty state. */
 export const useGoogleSyncing = () => useIsFetching({ queryKey: keys.stepSync }) > 0;

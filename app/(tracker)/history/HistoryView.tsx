@@ -1,22 +1,25 @@
 "use client";
 
-import { CalendarCheck, Dumbbell, Flame, LineChart, Moon, Scale, Search, Sparkles, Target, Trophy, UtensilsCrossed } from "lucide-react";
+import { CalendarCheck, Dumbbell, Flame, Footprints, LineChart, Moon, Scale, Search, Sparkles, Target, TrendingDown, TrendingUp, Trophy, UtensilsCrossed } from "lucide-react";
+import Link from "next/link";
 import { useMemo, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { parseDay } from "@/lib/day";
-import { useFirstLogDay, useGoogleStatus, useGoogleSyncing, useProfile, useSleepRange, useStartWeight, useSummary } from "@/lib/hooks";
+import { useFirstLogDay, useGoogleStatus, useGoogleSyncing, useProfile, useSleepRange, useStartWeight, useStepBackfill, useStepRange, useSummary } from "@/lib/hooks";
 import { fmt } from "@/lib/nutrition";
 import { averageOf, fmtSleep, groupNights, nightsOf } from "@/lib/sleep";
 import { useOnline } from "@/lib/offline";
+import { groupSteps, STEP_GOAL, stepStats } from "@/lib/steps";
 import type { SummaryRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { CaloriesChart, Donut, MiniBars, WeightLine, type CalPoint } from "../_components/charts";
 import { toLocalDate } from "../_components/LogSheets";
 import { OfflineNote } from "../_components/OfflineBanner";
 import SleepChart from "../_components/SleepChart";
+import StepsChart from "../_components/StepsChart";
 import { Page, PageHeader, SectionTitle } from "../_components/Page";
 import { TabBar, type ProfileTab } from "../profile/ProfileTabs";
 import MealSearch from "./MealSearch";
@@ -125,6 +128,12 @@ export default function HistoryView() {
   const syncing = useGoogleSyncing();
   const { rows: sleepRows, loading: sleepLoading } = useSleepRange(start, end, Boolean(google?.sleep) && online);
   const sleepNights = useMemo(() => groupNights(nightsOf(sleepRows), bucket), [sleepRows, bucket]);
+  const stepsOn = Boolean(google?.steps) && online;
+  const { rows: stepRows, loading: stepsLoading } = useStepRange(start, end, stepsOn);
+  const stepsBackfilling = useStepBackfill(days, stepsOn);
+  const stepPeriods = useMemo(() => groupSteps(stepRows, bucket), [stepRows, bucket]);
+  const steps = useMemo(() => stepStats(stepRows), [stepRows]);
+  const stepsByBucket = useMemo(() => new Map(stepPeriods.map((p) => [p.day, p.steps])), [stepPeriods]);
   const bestNight = sleepNights.reduce<(typeof sleepNights)[number] | null>((best, n) => (!best || n.score > best.score ? n : best), null);
   const pending = loading || profileLoading || (range === "all" && firstLoading);
   const unit = bucket === "day" ? "" : " (avg per logged day)";
@@ -212,8 +221,8 @@ export default function HistoryView() {
   return (
     <Page>
       <PageHeader eyebrow="Your trends" title="History">
-        <Tabs value={range} onValueChange={(v) => setRange(v as RangeKey)}>
-          <TabsList className="h-11 rounded-full p-1">
+        <Tabs value={range} onValueChange={(v) => setRange(v as RangeKey)} className="max-sm:w-full">
+          <TabsList className="h-11 rounded-full p-1 max-sm:grid max-sm:w-full max-sm:grid-cols-5">
             {TABS.map(({ key, label }) => (
               <TabsTrigger key={key} value={key} disabled={!online && key !== "7d"} className="rounded-full px-3 sm:px-4">
                 {label}
@@ -328,6 +337,64 @@ export default function HistoryView() {
                   />
                 </div>
                 <SleepChart nights={sleepNights} bucket={bucket} />
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {google?.connected && (
+        <Card className="rounded-3xl">
+          <CardContent className="grid grid-cols-[minmax(0,1fr)] gap-4">
+            <div className="flex min-h-6 items-center justify-between gap-2">
+              <SectionTitle>Steps{bucket === "day" ? "" : " (avg per day)"}</SectionTitle>
+              {stepsOn && steps.change !== null && (
+                <span
+                  className={cn(
+                    "flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold",
+                    steps.change >= 0 ? "bg-primary/15 text-primary" : "bg-chart-2/15 text-chart-2",
+                  )}
+                  title="Second half of the range compared with the first"
+                >
+                  {steps.change >= 0 ? <TrendingUp className="size-3.5" aria-hidden /> : <TrendingDown className="size-3.5" aria-hidden />}
+                  {steps.change >= 0 ? "+" : ""}
+                  {Math.round(steps.change * 100)}%
+                </span>
+              )}
+            </div>
+            {!google.steps ? (
+              <p className="text-sm text-muted-foreground">
+                <a href="/api/google-health/connect" className="underline underline-offset-4">
+                  Reconnect Google Health
+                </a>{" "}
+                and allow activity to see your step trends here.
+              </p>
+            ) : !online ? (
+              <p className="text-sm text-muted-foreground">Step trends need a connection. Today&apos;s steps are on the Today screen.</p>
+            ) : stepsLoading || ((syncing || stepsBackfilling) && stepPeriods.length === 0) ? (
+              <BarChartSkeleton />
+            ) : stepPeriods.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No steps recorded in this range yet. They appear after your phone or watch syncs to Google Health.</p>
+            ) : (
+              <div className="grid animate-in gap-4 duration-500 fade-in">
+                <div className="grid grid-cols-3 gap-3">
+                  <Highlight label="Avg steps" icon={Footprints} accent="pink" value={fmt(steps.average)} sub={`over ${steps.recorded} days`} />
+                  <Highlight
+                    label="Goal days"
+                    icon={Target}
+                    accent="lime"
+                    value={`${steps.goalDays}/${steps.recorded}`}
+                    sub={steps.streak > 1 ? `${steps.streak}-day streak` : `${fmt(STEP_GOAL)}+ steps`}
+                  />
+                  <Highlight
+                    label="Best day"
+                    icon={Trophy}
+                    accent="orange"
+                    value={steps.best ? fmt(steps.best.steps) : "—"}
+                    sub={steps.best ? periodLabel(steps.best.day, "day") : ""}
+                  />
+                </div>
+                <StepsChart periods={stepPeriods} bucket={bucket} />
               </div>
             )}
           </CardContent>
@@ -486,41 +553,110 @@ export default function HistoryView() {
       <Card className="rounded-3xl">
         <CardContent className="grid grid-cols-[minmax(0,1fr)] gap-4">
           <SectionTitle>Breakdown{unit}</SectionTitle>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                {["Period", "Days", "kcal", "Protein", "Carbs", "Fat", "Burned", "Active", "Water", "Weight"].map((h, i) => (
-                  <TableHead key={h} className={cn("text-xs tracking-wider text-muted-foreground uppercase", i === 0 && STICKY)}>
-                    {h}
-                  </TableHead>
-                ))}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {pending && <TableRowsSkeleton />}
-              {!pending &&
-                [...rows].reverse().map((r) => {
-                  const empty = !r.days_logged && !r.burned_kcal && r.avg_weight_kg === null && !r.water_ml;
-                  const over = perDay(r, r.calories, bucket) > goal * 1.1;
-                  return (
-                    <TableRow key={r.bucket} className={cn(empty && "text-muted-foreground/50")}>
-                      <TableCell className={STICKY}>{periodLabel(r.bucket, bucket)}</TableCell>
-                      <TableCell>{r.days_logged}</TableCell>
-                      <TableCell className={cn("font-semibold", over && "text-chart-3")}>{fmt(perDay(r, r.calories, bucket))}</TableCell>
-                      <TableCell>{fmt(perDay(r, r.protein_g, bucket))}g</TableCell>
-                      <TableCell>{fmt(perDay(r, r.carbs_g, bucket))}g</TableCell>
-                      <TableCell>{fmt(perDay(r, r.fat_g, bucket))}g</TableCell>
-                      <TableCell>{fmt(r.burned_kcal)}</TableCell>
-                      <TableCell>{r.active_min} min</TableCell>
-                      <TableCell>{fmt(r.water_ml / 1000, 1)} L</TableCell>
-                      <TableCell>{r.avg_weight_kg === null ? "—" : `${fmt(r.avg_weight_kg, 1)} kg`}</TableCell>
-                    </TableRow>
-                  );
-                })}
-            </TableBody>
-          </Table>
+          {/* Phones: one card per period instead of a ten-column table that has to be scrolled sideways */}
+          <ul className="grid gap-2 sm:hidden">
+            {pending &&
+              Array.from({ length: 5 }, (_, i) => <li key={i} aria-hidden className="h-[4.75rem] animate-pulse rounded-2xl bg-muted/60" />)}
+            {!pending &&
+              [...rows].reverse().map((r) => (
+                <BreakdownRow key={r.bucket} r={r} bucket={bucket} goal={goal} steps={stepsByBucket.get(r.bucket) ?? null} showSteps={stepsOn} />
+              ))}
+          </ul>
+          <div className="max-sm:hidden">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  {[...BREAKDOWN_HEADS.slice(0, 8), ...(stepsOn ? ["Steps"] : []), ...BREAKDOWN_HEADS.slice(8)].map((h, i) => (
+                    <TableHead key={h} className={cn("text-xs tracking-wider text-muted-foreground uppercase", i === 0 && STICKY)}>
+                      {h}
+                    </TableHead>
+                  ))}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {pending && <TableRowsSkeleton cols={stepsOn ? 11 : 10} />}
+                {!pending &&
+                  [...rows].reverse().map((r) => {
+                    const empty = !r.days_logged && !r.burned_kcal && r.avg_weight_kg === null && !r.water_ml;
+                    const over = perDay(r, r.calories, bucket) > goal * 1.1;
+                    const stepCount = stepsByBucket.get(r.bucket);
+                    return (
+                      <TableRow key={r.bucket} className={cn(empty && "text-muted-foreground/50")}>
+                        <TableCell className={STICKY}>{periodLabel(r.bucket, bucket)}</TableCell>
+                        <TableCell>{r.days_logged}</TableCell>
+                        <TableCell className={cn("font-semibold", over && "text-chart-3")}>{fmt(perDay(r, r.calories, bucket))}</TableCell>
+                        <TableCell>{fmt(perDay(r, r.protein_g, bucket))}g</TableCell>
+                        <TableCell>{fmt(perDay(r, r.carbs_g, bucket))}g</TableCell>
+                        <TableCell>{fmt(perDay(r, r.fat_g, bucket))}g</TableCell>
+                        <TableCell>{fmt(r.burned_kcal)}</TableCell>
+                        <TableCell>{r.active_min} min</TableCell>
+                        {stepsOn && <TableCell>{stepCount == null ? "—" : fmt(stepCount)}</TableCell>}
+                        <TableCell>{fmt(r.water_ml / 1000, 1)} L</TableCell>
+                        <TableCell>{r.avg_weight_kg === null ? "—" : `${fmt(r.avg_weight_kg, 1)} kg`}</TableCell>
+                      </TableRow>
+                    );
+                  })}
+              </TableBody>
+            </Table>
+          </div>
         </CardContent>
       </Card>
     </Page>
+  );
+}
+
+const BREAKDOWN_HEADS = ["Period", "Days", "kcal", "Protein", "Carbs", "Fat", "Burned", "Active", "Water", "Weight"];
+
+/** One period of the breakdown on a phone: calories against the goal up top, the rest as small chips. */
+function BreakdownRow({ r, bucket, goal, steps, showSteps }: { r: SummaryRow; bucket: Bucket; goal: number; steps: number | null; showSteps: boolean }) {
+  const kcal = perDay(r, r.calories, bucket);
+  const empty = !r.days_logged && !r.burned_kcal && r.avg_weight_kg === null && !r.water_ml && !steps;
+  const over = kcal > goal * 1.1;
+  const near = kcal >= goal * 0.85 && !over;
+  const chips = [
+    r.days_logged ? `P ${fmt(perDay(r, r.protein_g, bucket))}g · C ${fmt(perDay(r, r.carbs_g, bucket))}g · F ${fmt(perDay(r, r.fat_g, bucket))}g` : null,
+    r.burned_kcal ? `${fmt(r.burned_kcal)} burned` : null,
+    showSteps && steps ? `${fmt(steps)} steps` : null,
+    r.water_ml ? `${fmt(r.water_ml / 1000, 1)} L water` : null,
+    r.avg_weight_kg !== null ? `${fmt(r.avg_weight_kg, 1)} kg` : null,
+  ].filter(Boolean);
+  const label = periodLabel(r.bucket, bucket).replace("Week of ", "Wk of ");
+  const inner = (
+    <>
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="min-w-0 truncate text-sm font-semibold">{label}</span>
+        <span className="shrink-0 text-xs text-muted-foreground">
+          <b className={cn("font-heading text-lg font-normal text-foreground", over && "text-chart-3", near && "text-primary")}>{r.days_logged ? fmt(kcal) : "—"}</b> kcal
+        </span>
+      </div>
+      <span className="h-1 overflow-hidden rounded-full bg-foreground/10">
+        <span
+          className={cn("block h-full rounded-full", over ? "bg-chart-3" : near ? "bg-primary" : "bg-chart-2")}
+          style={{ width: `${Math.min((kcal / goal) * 100, 100)}%` }}
+        />
+      </span>
+      {chips.length > 0 ? (
+        <span className="flex flex-wrap gap-1.5">
+          {chips.map((c) => (
+            <span key={c} className="rounded-full bg-muted px-2 py-0.5 text-[0.7rem] text-muted-foreground">
+              {c}
+            </span>
+          ))}
+        </span>
+      ) : (
+        <span className="text-[0.7rem] text-muted-foreground">Nothing logged</span>
+      )}
+    </>
+  );
+  return (
+    <li className={cn(empty && "opacity-50")}>
+      {bucket === "day" && !empty ? (
+        <Link href={`/dashboard?date=${r.bucket}`} className="grid gap-2 rounded-2xl border bg-card/60 p-3 transition-colors active:bg-muted">
+          {inner}
+        </Link>
+      ) : (
+        <div className="grid gap-2 rounded-2xl border bg-card/60 p-3">{inner}</div>
+      )}
+    </li>
   );
 }

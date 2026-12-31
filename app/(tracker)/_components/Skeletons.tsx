@@ -365,10 +365,11 @@ export function MiniCardSkeleton() {
 const TABLE_WIDTHS = ["w-14", "w-6", "w-10", "w-10", "w-10", "w-8", "w-10", "w-14", "w-10", "w-14"];
 
 /** Body rows only: header cells are static and stay real. A cell is p-2 around a 20px line, plus a 1px row border. */
-export function TableRowsSkeleton({ rows = 8 }: { rows?: number }) {
+export function TableRowsSkeleton({ rows = 8, cols = TABLE_WIDTHS.length }: { rows?: number; cols?: number }) {
+  const widths = Array.from({ length: cols }, (_, c) => TABLE_WIDTHS[c % TABLE_WIDTHS.length]);
   return Array.from({ length: rows }, (_, r) => (
     <tr key={r} className="border-b last:border-0" aria-hidden>
-      {TABLE_WIDTHS.map((w, c) => (
+      {widths.map((w, c) => (
         <td key={c} className={cn("p-2 align-middle", c === 0 && STICKY)}>
           <Line className={cn("h-5 before:hidden animate-pulse", w)} />
         </td>

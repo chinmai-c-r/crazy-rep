@@ -9,6 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { activityIcon, activityLabel } from "@/lib/activities";
 import { fmt } from "@/lib/nutrition";
 import { useOnline } from "@/lib/offline";
+import { STEP_GOAL } from "@/lib/steps";
 import { createClient } from "@/lib/supabase/client";
 import { flatRow } from "@/lib/ui";
 import { cn } from "@/lib/utils";
@@ -244,4 +245,3 @@ export function WeightCard({ weights, loading, onAdd }: { weights: WeightLog[]; 
   );
 }
 
-const STEP_GOAL = 10_000;
